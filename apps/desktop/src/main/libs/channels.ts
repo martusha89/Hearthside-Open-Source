@@ -1,11 +1,11 @@
-import type { ChannelAccess, ChannelAccount, ChannelBotReassign, ChannelField, ChannelInfo, ChannelPairing, ChannelRoute, DmPolicy } from "@hearthside/ipc-contract";
-import { gatewayRequest as request } from "./channel-gateway";
+import type { ChannelAccess, ChannelAccount, ChannelBotReassign, ChannelField, ChannelInfo, ChannelPairing, ChannelRoute, DmPolicy, PresenceChannelSummary } from "@hearthside/ipc-contract";
+import { channelServiceRunningSince, gatewayRequest as request } from "./channel-gateway";
 import { type ChannelBotRecord, channelBot, channelBots, channelChatMode, channelJustMe, channelTokenFingerprint, connectionKey, connectionLabel, declinePairingCode, declinedPairings, forgetChannelBot, forgetDiscordAccount, forgetDiscordChatTargets, markChannelsUsed, setChannelBot, setChannelChatModeSetting, setChannelJustMe } from "./settings";
 import { applyChatMode, discordChannelLabel, prepareDiscordLabels } from "./channel-chat-mode";
 import { channelPermissionConfig, channelPermissionPatch, takesChannelPermissionMode } from "./channel-permission";
 import { withBot } from "./channel-locks";
-import { assertBotOwnedBy, botOwner, botsOwnedBy, boundAgentId, elsewhereMessage, setBotOwner, unfinishedMoveMessage } from "./channel-owners";
-import { revokeApprovals } from "./channel-approvals";
+import { assertBotOwnedBy, backfillBotChannel, botOwner, botsOwnedBy, boundAgentId, elsewhereMessage, knownCompanions, setBotOwner, unfinishedMoveMessage } from "./channel-owners";
+import { approvedSenders, revokeApprovals } from "./channel-approvals";
 import type { AudienceAccount } from "./intentions/audience";
 
 /**
@@ -151,6 +151,119 @@ export async function listChannelAccounts(channelId: string, agentId = ""): Prom
 }
 
 /**
+ * The same list, for a companion's Channels page: first note down any bot Letta
+ * already has answering for that companion (see `adoptBoundBot`).
+ *
+ * Kept apart from `listChannelAccounts` on purpose. That one is called from
+ * inside other bot changes, which already hold the bot's queue; adopting takes
+ * the same queue, so doing it there would wait on itself.
+ */
+export async function listChannelAccountsForPage(channelId: string, agentId = ""): Promise<ChannelAccount[]> {
+  if (agentId) {
+    const reply = await request<{ type: string; accounts?: Wire[] }>("channel_accounts_list", { channel_id: channelId });
+    for (const account of reply.accounts ?? []) await adoptBoundBot(channelId, account, agentId).catch(() => undefined);
+  }
+  return listChannelAccounts(channelId, agentId);
+}
+
+/**
+ * A bot Letta already has answering for this companion is this companion's bot.
+ *
+ * Decided 3 Dec: the connector is the record of whose bot it is, and a person
+ * should not have to "claim" what already works. Hearthside used to list such a
+ * bot as "not assigned yet" on every companion's page until someone pressed a
+ * button. Now its own note is filled in from the connector when that
+ * companion's page asks.
+ *
+ * Only when nothing contradicts it: Hearthside has no owner on record, no move
+ * is unfinished, the bot is not placed on another connection, and every chat it
+ * has goes to this same companion — on Telegram the reported binding can come
+ * from one stray chat, so the chats are what is checked. Anything else is left
+ * exactly as it was. Nothing is started, stopped or re-bound here: this only
+ * writes down what the connector already does.
+ */
+async function adoptBoundBot(channelId: string, account: Wire, agentId: string): Promise<void> {
+  const accountId = str(account.account_id);
+  if (!accountId || boundAgentId(account) !== agentId) return;
+  const unowned = () => {
+    const record = channelBot(accountId);
+    if (record?.agentId || record?.transfer) return false;
+    if (record && record.channelId !== undefined && record.channelId !== channelId) return false;
+    return !record || record.connection === null || record.connection === connectionKey();
+  };
+  if (!unowned()) return;
+  try {
+    const routes = await accountRoutes(channelId, accountId);
+    if (routes.some((route) => str(route.agent_id) !== agentId)) return;
+  } catch {
+    return; // Unread chats prove nothing either way; leave it as it was.
+  }
+  await withBot(accountId, async () => {
+    if (!unowned()) return;
+    setBotOwner(accountId, agentId, { channelId });
+    console.log(`[channels] ${channelId} bot ${str(account.display_name) || accountId} already answers for this companion in Letta; recorded as its bot`);
+  });
+}
+
+/**
+ * Remove a bot that belongs to no companion.
+ *
+ * A leftover bot had no way out: only an owner may remove a bot, and it has
+ * none. Allowed only for a bot Hearthside has no owner on record for, that is
+ * not part way through a move or placed on another connection, and that Letta
+ * does not have answering for a companion that still exists — that companion's
+ * own page is where it is removed, after `adoptBoundBot` has made it theirs.
+ */
+export async function removeUnassignedChannelBot(channelId: string, accountId: string): Promise<void> {
+  await withBot(accountId, async () => {
+    const record = channelBot(accountId);
+    if (record?.agentId) throw new Error("This bot belongs to a companion. Remove it from that companion's Channels page.");
+    if (record?.transfer) throw new Error(unfinishedMoveMessage());
+    if (record && record.connection !== null && record.connection !== connectionKey()) throw new Error(elsewhereMessage(record.connection));
+    const account = (await request<{ accounts?: Wire[] }>("channel_accounts_list", { channel_id: channelId })).accounts?.find((item) => str(item.account_id) === accountId);
+    if (!account) throw new Error("That bot is no longer set up here.");
+    const bound = boundAgentId(account);
+    if (bound) {
+      const companions = await knownCompanions();
+      if (companions === null) throw new Error("Hearthside couldn't check whether this bot's companion still exists, so it wasn't removed. Try again in a moment.");
+      if (companions.has(bound)) throw new Error("This bot answers for another companion. Remove it from that companion's Channels page.");
+    }
+    await request<Wire>("channel_account_stop", { channel_id: channelId, account_id: accountId }).catch(() => undefined);
+    await request<Wire>("channel_account_delete", { channel_id: channelId, account_id: accountId });
+    forgetChannelBot(accountId);
+    if (channelId === "discord") forgetDiscordAccount(accountId);
+  });
+}
+
+/** Aggregate only the requesting companion's bots; Presence never receives other owners or bot identities. */
+export async function presenceChannelSummary(agentId: string, revision: number): Promise<PresenceChannelSummary> {
+  const lists = await Promise.all(["telegram", "discord"].map((channelId) => listChannelAccounts(channelId, agentId)));
+  const owned = lists.flat().filter((account) => account.ownerAgentId === agentId);
+  const configured = owned.filter((account) => account.configured);
+  // The service reports "running" when its process is up; its bots are started
+  // after that and each takes a moment to connect. The runtime's account data
+  // has one fact for both (`running: false`), so a bot is told apart from a
+  // failed one by what else is known: it is switched on, Hearthside wants it
+  // running, and the service came up only a moment ago. A start that failed
+  // leaves the account switched off, and one still not connected after the
+  // window below is counted as before.
+  let since: number | null = null;
+  try { since = channelServiceRunningSince(); } catch { since = null; }
+  const justStarted = since !== null && Date.now() - since < CONNECTING_GRACE_MS;
+  const connecting = (account: ChannelAccount) => justStarted && account.here && account.enabled && !account.running
+    && channelBot(account.accountId)?.wanted === true;
+  return {
+    revision,
+    configured: configured.length,
+    running: configured.filter((account) => account.here && account.enabled && account.running && !account.conflict && !account.unfinishedMove).length,
+    problems: configured.filter((account) => account.conflict || account.unfinishedMove || (account.here && account.enabled && !account.running && !connecting(account))).length,
+  };
+}
+
+/** How long after the service comes up a wanted, switched-on bot may still be connecting. */
+const CONNECTING_GRACE_MS = 60_000;
+
+/**
  * The same inventory, for a privacy decision rather than a screen.
  *
  * A window can treat a missing list as "nothing to show". A check that decides
@@ -292,6 +405,7 @@ export async function setupChannel(input: {
       markChannelsUsed();
       if (input.access === "just-me") setChannelJustMe(accountId, true);
       setChannelBot(accountId, {
+        channelId: input.channelId,
         connection: connectionKey(),
         owner: "hearthside",
         wanted: true,
@@ -357,6 +471,10 @@ export async function setChannelAccountRunning(channelId: string, accountId: str
       channel_id: channelId,
       account_id: accountId,
     });
+    // The runtime has just acted on this bot on this channel: a record from
+    // before records named their channel can learn it now. Never a reason for
+    // the start or stop itself to fail.
+    await backfillBotChannel(accountId, channelId).catch(() => undefined);
     return toAccount(reply.account ?? {}, agentId);
   });
 }
@@ -522,12 +640,24 @@ export async function setChannelAccess(channelId: string, accountId: string, acc
   assertBotOwnedBy(accountId, agentId, "have its access changed");
   return withBot(accountId, async () => {
     assertBotOwnedBy(accountId, agentId, "have its access changed");
-    const locked = access === "just-me" && allowedUsers.length > 0;
-    const dmPolicy: DmPolicy = access === "open" ? "open" : locked ? "allowlist" : "pairing";
     // Who was allowed until now, so that anyone this change removes can have
     // their approval taken back as well. Read before the change, in the queue.
     const before = (await listChannelAccounts(channelId, agentId)).find((account) => account.accountId === accountId);
     const removed = new Set((before?.allowedUsers ?? []).filter((user) => !allowedUsers.includes(user)));
+    // "Just me" with nobody named yet, on a bot exactly one person has been
+    // approved on: that person is the "me". They are named now, as they would
+    // have been had "Just me" been chosen before they were approved, instead
+    // of having their approval taken back and being made to ask again. Never
+    // someone this very change takes off the allowed list: that is a removal.
+    // With several people approved nobody can be picked for them, so that case
+    // stays as it was: everyone asks again and the first approved is kept.
+    if (access === "just-me" && allowedUsers.length === 0) {
+      let approved: string[] = [];
+      try { approved = [...new Set(approvedSenders(channelId, accountId))]; } catch { /* Unreadable: nobody is named on a guess. */ }
+      if (approved.length === 1 && !removed.has(approved[0]!)) allowedUsers = approved;
+    }
+    const locked = access === "just-me" && allowedUsers.length > 0;
+    const dmPolicy: DmPolicy = access === "open" ? "open" : locked ? "allowlist" : "pairing";
     if (access !== "just-me" && removed.size > 0) {
       await revokeApprovals(channelId, accountId, (senderId) => removed.has(senderId));
     }
@@ -573,6 +703,31 @@ export async function setChannelChatMode(accountId: string, mode: "main" | "serv
 
 export function declinePairing(code: string): void {
   declinePairingCode(code);
+}
+
+/** Authorization evidence: no display enrichment or tolerant defaults.
+ * Uses the established gateway lifecycle; inspection can start that service. */
+export async function inspectChannelRoutes(agentId: string): Promise<ChannelRoute[]> {
+  if (!agentId.trim()) throw new Error("No companion was named for route inspection.");
+  const lists = await Promise.all(SHOWN.map(async (channelId) => {
+    const reply = await request<{ type?: unknown; success?: unknown; channel_id?: unknown; routes?: unknown }>("channel_routes_list", { channel_id: channelId, agent_id: agentId });
+    if (reply.type !== "channel_routes_list_response" || reply.success !== true || reply.channel_id !== channelId || !Array.isArray(reply.routes)) throw new Error("The channel route list could not be read.");
+    return reply.routes.map((value: unknown): ChannelRoute => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Incomplete channel route.");
+      const route = value as Wire;
+      // Validate scope as well as shape: a cross-agent reply is not evidence of absence.
+      if (route.channel_id !== channelId || route.agent_id !== agentId
+        || typeof route.account_id !== "string" || !route.account_id.trim()
+        || typeof route.chat_id !== "string" || !route.chat_id.trim()
+        || typeof route.conversation_id !== "string" || typeof route.enabled !== "boolean") {
+        throw new Error("Incomplete or out-of-scope channel route.");
+      }
+      return { channelId, accountId: route.account_id, chatId: route.chat_id,
+        conversationId: route.conversation_id, enabled: route.enabled,
+        chatType: route.chat_type === "channel" ? "channel" : "direct", threadId: str(route.thread_id) || null, label: null };
+    });
+  }));
+  return lists.flat();
 }
 
 export async function listChannelRoutes(agentId: string): Promise<ChannelRoute[]> {
@@ -847,7 +1002,9 @@ export async function claimChannelBot(channelId: string, accountId: string, agen
     // here on leaves the bot unclaimed and switched off, which start-up holds,
     // rather than half claimed and answering.
     const record = channelBot(accountId);
-    setChannelBot(accountId, { ...record, connection: connectionKey(), owner: "hearthside", wanted: false });
+    // An account ID can exist on multiple protocols. Park without minting a
+    // new protocol or connection proof from the previous record's agent ID.
+    setChannelBot(accountId, { connection: null, owner: "hearthside", ...record, wanted: false });
     await stopBeforeOwnerChange(channelId, accountId, "claimed");
     // The runtime routes inbound messages by the account's own binding, so bind it
     // too: a claim that only Hearthside knew about would not change where replies go.
@@ -856,8 +1013,14 @@ export async function claimChannelBot(channelId: string, accountId: string, agen
       account_id: accountId,
       runtime: { agent_id: agentId, conversation_id: "default" },
     });
-    setBotOwner(accountId, agentId, { connection: connectionKey(), wanted: false, transfer: null });
-    return (await listChannelAccounts(channelId, agentId)).find((item) => item.accountId === accountId) ?? account;
+    const reply = await request<{ accounts?: Wire[] }>("channel_accounts_list", { channel_id: channelId });
+    const matches = reply.accounts?.filter(item => item.channel_id === channelId && item.account_id === accountId);
+    const bound = matches?.length === 1 ? matches[0] : undefined;
+    if (!bound || boundAgentId(bound) !== agentId || bound.running !== false || bound.enabled !== false) {
+      throw new Error("The stopped bot's binding wasn't confirmed, so it hasn't been claimed.");
+    }
+    setBotOwner(accountId, agentId, { channelId, connection: connectionKey(), wanted: false, transfer: null });
+    return toAccount(bound, agentId);
   });
 }
 

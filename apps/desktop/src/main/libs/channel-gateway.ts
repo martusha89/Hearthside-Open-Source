@@ -66,6 +66,15 @@ const statusListeners = new Set<(status: ChannelServiceStatus) => void>();
 export function channelServiceStatus(): ChannelServiceStatus {
   return status;
 }
+let runningSince: number | null = null;
+/**
+ * When the service process last became ready, or null while it is not running.
+ * Its bots are started after that, one by one, and each takes a moment to
+ * connect: "running" says the process is up, not that a bot is.
+ */
+export function channelServiceRunningSince(): number | null {
+  return runningSince;
+}
 export function onChannelServiceStatus(listener: (status: ChannelServiceStatus) => void): () => void {
   statusListeners.add(listener);
   return () => statusListeners.delete(listener);
@@ -74,6 +83,10 @@ function setServiceStatus(next: Omit<ChannelServiceStatus, "revision">): void {
   const same = next.state === status.state && (next.reason ?? null) === (status.reason ?? null)
     && (next.nextRetryAt ?? null) === (status.nextRetryAt ?? null) && (next.recovered ?? null) === (status.recovered ?? null);
   if (same) return;
+  // When the service last came up, for anything that has to tell "still
+  // connecting" from "not connected" (see channelServiceRunningSince).
+  if (next.state !== "running") runningSince = null;
+  else if (status.state !== "running") runningSince = Date.now();
   status = { ...next, revision: status.revision + 1 };
   for (const listener of statusListeners) {
     try { listener(status); } catch (error) { console.warn(`[channels] status listener failed: ${String(error)}`); }
@@ -86,6 +99,12 @@ const reasonText = (error: unknown) => (error instanceof Error ? error.message :
 // A start is retried; channel commands that failed meanwhile are not resent.
 const RETRY_MS = [5_000, 15_000, 60_000, 300_000];
 const BLOCKED_RETRY_MS = 300_000;
+/** The least time between two starts that channel commands (not the timer, not a person) may cause. */
+const REQUEST_START_GAP_MS = 15_000;
+/** A blocked lease is inspected (process probes) on every start, and seldom clears by itself. */
+const BLOCKED_REQUEST_START_GAP_MS = 60_000;
+/** When the last start of the service began, whoever asked for it. */
+let lastStartAt = 0;
 let retryTimer: NodeJS.Timeout | null = null;
 let attempts = 0;
 function cancelRetry(): void {
@@ -400,9 +419,12 @@ function ensureGateway(): Promise<Gateway> {
   const upstream = target;
   // A bot operation may lazily start this shared service. Its IO callbacks and
   // background readiness work must not inherit that operation's reentrant lock.
+  if (!running) lastStartAt = Date.now();
   running ??= withoutBotContext(() => startGateway(upstream, epoch)).catch((error: Error) => {
     if (epoch === generation) {
       running = null;
+      // Measured from the failure as well: a start can take a minute to fail.
+      lastStartAt = Date.now();
       scheduleRetry(epoch, error);
     }
     throw error;
@@ -432,10 +454,20 @@ export async function gatewayRequest<T extends Record<string, unknown>>(type: st
   // "Retrying in 300s" was really a full start attempt (a relay, a lease
   // inspection, process probes) every five seconds, with the status flickering
   // between "starting" and "blocked" and the Recover button coming and going.
-  // The retry timer, and a person pressing "Try now" or "Recover", are what
-  // start it again; until then a command fails at once and says why.
+  // So a command does not start one every time. But failing every command
+  // until the timer fires left the service down for up to five minutes after
+  // whatever stopped it had gone (the network back, a lease released), with
+  // every bot change and every channel check refused meanwhile. A command may
+  // therefore bring the next attempt forward, at most once per
+  // REQUEST_START_GAP_MS since the last start began; inside that gap it still
+  // fails at once and says why. The attempt counts like any other, so a
+  // service that keeps failing keeps backing off.
   if (!running && retryTimer) {
-    throw new Error(`The channel service isn't running${status.reason ? ` (${status.reason})` : ""}. Hearthside will try again shortly; you can also start it from Channels.`);
+    const gap = status.state === "blocked" ? BLOCKED_REQUEST_START_GAP_MS : REQUEST_START_GAP_MS;
+    if (Date.now() - lastStartAt < gap) {
+      throw new Error(`The channel service isn't running${status.reason ? ` (${status.reason})` : ""}. Hearthside will try again shortly; you can also start it from Channels.`);
+    }
+    cancelRetry();
   }
   const gateway = await ensureGateway();
   if (gateway.closed) throw new Error("The channel service was stopped.");

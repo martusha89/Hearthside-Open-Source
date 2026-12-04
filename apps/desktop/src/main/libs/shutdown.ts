@@ -1,5 +1,5 @@
 import { reopenGatewayAfterFailedQuit, shutdownGateway } from "./channel-gateway";
-import { closeAllConnectors } from "./connectors";
+import { closeConnectorsForQuit, reopenConnectorsAfterFailedQuit } from "./connectors";
 import { cancelAllImageSetup } from "./image-setup";
 import { cancelLettaSignIn } from "./letta-signin";
 import { runtimeStoppedStrict } from "./owned-server";
@@ -32,7 +32,7 @@ export async function shutdownForQuit(limitMs: number): Promise<void> {
   cancelLettaSignIn();
   shutdownComputerListener();
   try {
-    await within(Promise.all([disconnect(), closeAllConnectors(), shutdownGateway(), computerListenerStopped()]), limitMs);
+    await within(Promise.all([closeConnectorsForQuit(), disconnect(), shutdownGateway(), computerListenerStopped()]), limitMs);
     const left = Math.max(0, limitMs - (Date.now() - started));
     await runtimeStoppedStrict(left);
   } catch (error) {
@@ -40,6 +40,7 @@ export async function shutdownForQuit(limitMs: number): Promise<void> {
     // answered "Hearthside is closing" until the process was killed.
     reopenAfterFailedQuit();
     reopenGatewayAfterFailedQuit();
+    reopenConnectorsAfterFailedQuit();
     throw error;
   }
 }

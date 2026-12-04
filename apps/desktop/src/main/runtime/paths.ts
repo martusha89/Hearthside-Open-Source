@@ -3,8 +3,21 @@ import { dirname, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 
+/**
+ * What a person sees when the installed runtime files are not the ones Hearthside shipped
+ * (field report, 3 Dec: a companion edited them). The cure is the same whichever file it
+ * was and however it changed, so the message says the cure rather than the mechanism.
+ */
+export const INSTALL_CHANGED = "Hearthside's program files were changed. Reinstall Hearthside to fix it. Your chats, memory and settings are kept.";
+
 /** Entry point of the pinned @letta-ai/letta-code runtime. */
 export function resolveLettaCli(): string {
+  if (!app.isPackaged) return checkedLettaCli();
+  // Installed, a missing or unreadable file is the same event as an altered one.
+  try { return checkedLettaCli(); } catch { throw new Error(INSTALL_CHANGED); }
+}
+
+function checkedLettaCli(): string {
   // Unpackaged, the app may run from out/main (e2e, electron .) where getAppPath() is not
   // the package root: try the path relative to this file first, as channel-runtimes does.
   const prepared = [join(app.getAppPath(), "build", "patched-runtime"), ...(typeof __dirname === "string" ? [join(__dirname, "..", "..", "build", "patched-runtime")] : [])];
@@ -18,7 +31,7 @@ export function resolveLettaCli(): string {
       manifest.upstreamSha256 !== "d32706d8852136c8a8a30ae4b587845417fbd1bfccc2b96d73675d1f25b09acc" ||
       // These pins live in the app bundle, not beside the mutable runtime files.
       // Update only with the source transform + policy contract tests.
-      manifest.artifactSha256 !== "48ecc748e4019f48b3b098905e761b010d11eeafbe0c066ebc96f8bb1d30c177" ||
+      manifest.artifactSha256 !== "a20fbe48263adc89bfc3164ca73e0cbdd1c3c5336dfe06687d5fa2cd527f17d4" ||
       manifest.policySha256 !== "6e3ca2413eaa3d15ad97d53cc076357b51b8c78102767cf4ad6a383d8418a809" ||
       hash(entry) !== manifest.artifactSha256 ||
       hash(join(root, "hearthside-runtime-policy.mjs")) !== manifest.policySha256) {

@@ -19,6 +19,8 @@ Hearthside brings conversations, memory, tools, channels, backups, and companion
 
 > [!NOTE]
 > This is not the supported Windows installer. Source builds have their own identity and profile, and are maintained by the person who builds them.
+>
+> The code currently matches Hearthside **0.1.46** (4 December 2026).
 
 ## At a glance
 

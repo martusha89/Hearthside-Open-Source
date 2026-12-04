@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   DAYS,
   HEARTBEAT_NAME,
@@ -12,11 +12,12 @@ import {
 import { relativeTime } from "../lib/format";
 import { CompanionPageHeader } from "./CompanionPageHeader";
 import { useAppStore } from "../store";
-import type { ChannelAccount, Schedule, ScheduleRun } from "../types";
+import type { ChannelAccount, CloudSchedule, ExecutionComputer, Schedule, ScheduleRun } from "../types";
 import { channelDisplayName, parseDelivery, type ScheduleDelivery, withDelivery } from "../lib/schedule-presets";
 import { Spinner } from "./icons";
 import { LaterActions } from "./LaterActions";
 import { BackToChat } from "./BackToChat";
+import { scheduleTiming } from "./presence-state";
 import { TimezoneSelect, ZonedDateTime } from "./ZonedDateTime";
 import { isExplicitInstant } from "../lib/zoned-date";
 
@@ -46,7 +47,7 @@ function hourOptions() {
   ));
 }
 
-function ScheduleForm({ agentId, onSaved, heartbeat }: { agentId: string; onSaved: () => void; heartbeat: boolean }) {
+function ScheduleForm({ agentId, onSaved, heartbeat, location }: { agentId: string; onSaved: () => void; heartbeat: boolean; location: string }) {
   const conversations = useAppStore((state) => state.conversations);
   const [name, setName] = useState(heartbeat ? HEARTBEAT_NAME : "");
   const [prompt, setPrompt] = useState("");
@@ -146,9 +147,9 @@ function ScheduleForm({ agentId, onSaved, heartbeat }: { agentId: string; onSave
         if (complete && !busy) void save();
       }}
     >
-      <h3 className="text-sm font-semibold text-ink-900">{heartbeat ? "Add a heartbeat" : "New schedule"}</h3>
+      <h3 className="text-sm font-semibold text-ink-900">{heartbeat ? "Add a heartbeat" : "New schedule"} · {location}</h3>
       <LaterActions current="schedules" />
-      <p className="text-xs text-muted">Saving authorizes a model turn at these times using the instructions and destination below. Your companion's model may use credits.</p>
+      <p className="text-xs text-muted">Saving authorizes a model turn at these times using the instructions and destination below. This schedule is stored on {location.toLowerCase()}. Your companion's model may use credits.</p>
       {heartbeat && (
         <p className="text-xs text-muted">
           At the times you choose, your agent gets a quiet nudge to check in: look at its memory and recent chats, and reach out if there's
@@ -271,12 +272,26 @@ function ScheduleForm({ agentId, onSaved, heartbeat }: { agentId: string; onSave
   );
 }
 
-function ScheduleCard({ schedule, onChanged }: { schedule: Schedule; onChanged: () => void }) {
+function ScheduleCard({
+  schedule,
+  onChanged,
+  origin,
+  originLabel,
+  targetName,
+}: {
+  schedule: Schedule | CloudSchedule;
+  onChanged: () => void;
+  origin: "runtime" | "cloud";
+  originLabel: string;
+  targetName?: string;
+}) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [runs, setRuns] = useState<ScheduleRun[] | null>(null);
   const paused = schedule.status === "paused";
   const done = schedule.status === "fired" || schedule.status === "cancelled";
+  const hosted = origin === "cloud";
+  const cloud = hosted ? schedule as CloudSchedule : null;
 
   const act = async (label: string, action: () => Promise<unknown>) => {
     setBusy(label);
@@ -297,24 +312,30 @@ function ScheduleCard({ schedule, onChanged }: { schedule: Schedule; onChanged: 
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-2 text-sm font-medium text-ink-900">
             {schedule.name}
+            <span className={hosted ? "rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-normal text-accent" : "rounded-full bg-surface-tertiary px-2 py-0.5 text-[11px] font-normal text-muted"}>{originLabel}</span>
             {paused && <span className="rounded-full bg-surface-tertiary px-2 py-0.5 text-[11px] font-normal text-muted">Paused</span>}
             {done && <span className="rounded-full bg-surface-tertiary px-2 py-0.5 text-[11px] font-normal text-muted">Done</span>}
           </span>
           <span className="block text-xs text-ink-700">
-            {describeCron(schedule.cron, schedule.recurring, schedule.scheduledFor)}
+            {/* A Letta Cloud pattern is UTC: shown in this computer's time, or marked UTC. */}
+            {scheduleTiming(schedule, hosted)}
             {(() => {
               const to = parseDelivery(schedule.prompt);
               return to.kind === "channel" ? ` · sends to ${channelDisplayName(to.channelId)} (${to.name})` : "";
             })()}
           </span>
           <span className="mt-0.5 block text-[11px] text-muted">
-            {schedule.lastRunAt
+            {cloud?.nextRunAt
+              ? `Next ${new Date(cloud.nextRunAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}${targetName ? ` · runs on ${targetName}` : ""}`
+              : hosted
+                ? `Stored in Letta Cloud${targetName ? ` · runs on ${targetName}` : ""}`
+                : schedule.lastRunAt
               ? `Last ran ${ranAgo(schedule.lastRunAt)}${schedule.lastRunOutcome && schedule.lastRunOutcome !== "queued" ? ` (${schedule.lastRunOutcome})` : ""}`
               : "Hasn't run yet"}
             {schedule.lastRunError && <span className="text-error"> · {schedule.lastRunError}</span>}
           </span>
         </span>
-        <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+        {!hosted && <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
           <button type="button" className="button-secondary" disabled={busy !== null} onClick={() => void act("run", () => window.bridge.runScheduleNow(schedule.id))}>
             {busy === "run" && <Spinner className="h-3.5 w-3.5" />}
             Run now
@@ -329,13 +350,16 @@ function ScheduleCard({ schedule, onChanged }: { schedule: Schedule; onChanged: 
               {paused ? "Resume" : "Pause"}
             </button>
           )}
-        </div>
+        </div>}
       </div>
       <details
         className="text-xs"
         onToggle={(event) => {
           if ((event.target as HTMLDetailsElement).open && runs === null) {
-            void window.bridge.listScheduleRuns(schedule.id).then(setRuns).catch((failure: unknown) => setError(errorText(failure)));
+            void (hosted
+              ? window.bridge.listCloudScheduleRuns(schedule.agentId, schedule.id)
+              : window.bridge.listScheduleRuns(schedule.id))
+              .then(setRuns).catch((failure: unknown) => setError(errorText(failure)));
           }
         }}
       >
@@ -350,19 +374,21 @@ function ScheduleCard({ schedule, onChanged }: { schedule: Schedule; onChanged: 
             {runs.map((run, index) => (
               <li key={index} className="text-ink-700">
                 {new Date(run.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}: {run.status}
+                {run.summary && <span className="text-muted"> · {run.summary}</span>}
                 {run.error && <span className="text-error"> ({run.error})</span>}
               </li>
             ))}
           </ul>
         )}
-        <button
+        {!hosted && <button
           type="button"
           className="mt-2 text-error hover:underline"
           disabled={busy !== null}
           onClick={() => void act("delete", () => window.bridge.deleteSchedule(schedule.id))}
         >
           Delete this schedule
-        </button>
+        </button>}
+        {hosted && <p className="mt-2 text-muted">This schedule is owned by Letta Cloud. Hearthside shows it here without pretending it is a schedule stored on this computer.</p>}
       </details>
       {error && <p role="alert" className="break-words text-xs text-error">{error}</p>}
     </div>
@@ -374,18 +400,40 @@ export function SchedulesView() {
   const agentName = useAppStore((state) => state.agents.find((agent) => agent.id === state.agentId)?.name ?? "Your agent");
   const backend = useAppStore((state) => state.connection?.backend);
   const [schedules, setSchedules] = useState<Schedule[] | null>(null);
+  const [cloudSchedules, setCloudSchedules] = useState<CloudSchedule[] | null>(null);
+  const [computers, setComputers] = useState<ExecutionComputer[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
   const [form, setForm] = useState<"none" | "schedule" | "heartbeat">("none");
+  const refreshGeneration = useRef(0);
+  const runtimeLabel = backend === "remote" ? "Your server" : "This computer";
 
   const refresh = useCallback(async () => {
     if (!agentId) return;
-    try {
-      setSchedules(await window.bridge.listSchedules(agentId));
-    } catch (failure) {
-      setError(errorText(failure));
-    }
-  }, [agentId]);
+    const generation = ++refreshGeneration.current;
+    // What is on screen stays there while this reads: a refresh after Run now,
+    // Pause or Delete must not swap the list for a spinner and close whatever
+    // history was open. Errors change only when the new answer is in.
+    const [runtimeResult, cloudResult, computerResult] = await Promise.allSettled([
+      window.bridge.listSchedules(agentId),
+      backend === "cloud" ? window.bridge.listCloudSchedules(agentId) : Promise.resolve([] as CloudSchedule[]),
+      backend === "cloud" ? window.bridge.listExecutionComputers() : Promise.resolve([] as ExecutionComputer[]),
+    ]);
+    if (generation !== refreshGeneration.current) return;
+    // A read that failed keeps the list last shown (empty on a first load) beside its error.
+    if (runtimeResult.status === "fulfilled") { setSchedules(runtimeResult.value); setError(null); }
+    else { setSchedules((shown) => shown ?? []); setError(errorText(runtimeResult.reason)); }
+    if (cloudResult.status === "fulfilled") { setCloudSchedules(cloudResult.value); setCloudError(null); }
+    else { setCloudSchedules((shown) => shown ?? []); setCloudError(errorText(cloudResult.reason)); }
+    if (computerResult.status === "fulfilled") setComputers(computerResult.value);
+  }, [agentId, backend]);
   useEffect(() => {
+    // Another companion or connection: nothing shown so far belongs to it.
+    setSchedules(null);
+    setCloudSchedules(null);
+    setComputers([]);
+    setError(null);
+    setCloudError(null);
     void refresh();
   }, [refresh]);
 
@@ -395,17 +443,15 @@ export function SchedulesView() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto grid w-full max-w-3xl gap-4 px-6 py-6">
           <p className="text-sm text-muted">
-            Messages {agentName} gets on a timetable.{" "}
-            {backend === "remote"
-              ? "They run on your server."
-              : "They run while Hearthside is running on this computer. Closing the window keeps it running."}
+            Messages {agentName} gets on a timetable. Hearthside keeps each schedule tied to the place that owns and fires it.
           </p>
-          <p className="text-xs text-muted">Closing the window may leave Hearthside running in the tray. Quitting does not cancel work already accepted by the runtime; server-owned schedules may continue on your server.</p>
+          <p className="text-xs text-muted">Letta Cloud schedules keep firing when Hearthside is closed. {runtimeLabel} schedules run only while their owning runtime is available.</p>
           {error && <p role="alert" className="rounded-xl bg-error-light px-3.5 py-2.5 text-sm text-error">{error}</p>}
+          {cloudError && <p role="alert" className="rounded-xl bg-error-light px-3.5 py-2.5 text-sm text-error">{error ? "Letta Cloud schedules could not be loaded" : `${runtimeLabel} schedules are still shown, but Letta Cloud schedules could not be loaded`}: {cloudError}</p>}
           {form === "none" && agentId && (
             <div className="flex flex-wrap gap-2">
               <button type="button" className="button-primary" onClick={() => setForm("schedule")}>
-                New schedule
+                New schedule · {runtimeLabel}
               </button>
               <button type="button" className="button-secondary" onClick={() => setForm("heartbeat")}>
                 Add a heartbeat
@@ -417,17 +463,40 @@ export function SchedulesView() {
               key={form}
               agentId={agentId}
               heartbeat={form === "heartbeat"}
+              location={runtimeLabel}
               onSaved={() => {
                 setForm("none");
                 void refresh();
               }}
             />
           )}
-          {!schedules && !error && <Spinner className="h-4 w-4 text-muted" />}
-          {schedules?.length === 0 && form === "none" && <p className="text-sm text-muted">No schedules yet.</p>}
-          {schedules?.map((schedule) => (
-            <ScheduleCard key={schedule.id} schedule={schedule} onChanged={() => void refresh()} />
-          ))}
+          {(!schedules || !cloudSchedules) && !error && <Spinner className="h-4 w-4 text-muted" />}
+          {schedules?.length === 0 && cloudSchedules?.length === 0 && form === "none" && <p className="text-sm text-muted">No schedules yet.</p>}
+          {cloudSchedules && cloudSchedules.length > 0 && (
+            <section className="grid gap-2" aria-labelledby="cloud-schedules-heading">
+              <div>
+                <h2 id="cloud-schedules-heading" className="text-sm font-semibold text-ink-900">Letta Cloud · {cloudSchedules.length}</h2>
+                <p className="text-xs text-muted">Stored and fired by Letta Cloud, even when this app is closed.</p>
+              </div>
+              {cloudSchedules.map((schedule) => {
+                const targetName = schedule.targetDeviceId
+                  ? computers.find((computer) => computer.deviceId === schedule.targetDeviceId)?.name ?? "a connected computer"
+                  : "Cloud sandbox";
+                return <ScheduleCard key={`cloud:${schedule.id}`} schedule={schedule} origin="cloud" originLabel="Letta Cloud" targetName={targetName} onChanged={() => void refresh()} />;
+              })}
+            </section>
+          )}
+          {schedules && schedules.length > 0 && (
+            <section className="grid gap-2" aria-labelledby="runtime-schedules-heading">
+              <div>
+                <h2 id="runtime-schedules-heading" className="text-sm font-semibold text-ink-900">{runtimeLabel} · {schedules.length}</h2>
+                <p className="text-xs text-muted">Stored by the runtime on {runtimeLabel.toLowerCase()} and available while that runtime is running.</p>
+              </div>
+              {schedules.map((schedule) => (
+                <ScheduleCard key={`runtime:${schedule.id}`} schedule={schedule} origin="runtime" originLabel={runtimeLabel} onChanged={() => void refresh()} />
+              ))}
+            </section>
+          )}
         </div>
       </div>
     </main>

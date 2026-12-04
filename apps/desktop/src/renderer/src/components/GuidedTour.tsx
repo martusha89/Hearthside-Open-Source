@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useAppStore } from "../store";
 
 /**
@@ -62,6 +62,15 @@ export const TOUR_STOPS: Stop[] = [
   },
 ];
 
+/**
+ * The stops this tour makes. One whose element isn't on screen is left out,
+ * except the message box: the app opens on Presence, which has none, so the
+ * tour opens the companion's chat for that stop instead of dropping it.
+ */
+export function tourStops<T extends { target: string }>(stops: T[], onScreen: (target: string) => boolean, canOpenChat: boolean): T[] {
+  return stops.filter((stop) => onScreen(stop.target) || (stop.target === "composer" && canOpenChat));
+}
+
 const PAD = 6;
 const CARD_WIDTH = 320;
 
@@ -83,6 +92,15 @@ export function GuidedTour() {
   const [index, setIndex] = useState(0);
   const [rect, setRect] = useState<DOMRect | null>(null);
   const [, setTick] = useState(0);
+  // Only from Presence, and only with a companion to talk to: from any other
+  // view the tour goes on leaving the message box out, as it did.
+  const view = useAppStore((state) => state.view);
+  const hasCompanion = useAppStore((state) => state.agentId !== null);
+  /** The tour left Presence for the message-box stop; it goes back when it ends. */
+  const leftPresence = useRef(false);
+  // Still counted once the chat is opening: its message box is not in the page
+  // for the first moment, and the stop must not drop out from under the person.
+  const canOpenChat = hasCompanion && (view === "presence" || leftPresence.current);
 
   useEffect(() => {
     if (!wanted) {
@@ -97,12 +115,26 @@ export function GuidedTour() {
     return () => clearTimeout(timer);
   }, [wanted]);
 
-  const stops = TOUR_STOPS.filter((stop) => !active || rectOf(stop.target));
+  const stops = active ? tourStops(TOUR_STOPS, (target) => rectOf(target) !== null, canOpenChat) : TOUR_STOPS;
   const stop = stops[Math.min(index, stops.length - 1)];
   const finish = useCallback(() => {
     setActive(false);
+    if (leftPresence.current) {
+      leftPresence.current = false;
+      useAppStore.getState().openPresence();
+    }
     void saveSettings({ toured: true });
   }, [saveSettings]);
+
+  // The message box lives in a chat. Reaching its stop from Presence opens the
+  // companion's main chat (a new one if there is none yet) so there is one to show.
+  useEffect(() => {
+    if (!active || stop?.target !== "composer" || rectOf("composer")) return;
+    const state = useAppStore.getState();
+    if (!state.agentId || state.view !== "presence") return;
+    leftPresence.current = true;
+    state.openChat(state.conversations.find((conversation) => conversation.main)?.id ?? null);
+  }, [active, stop]);
 
   useLayoutEffect(() => {
     if (!active || !stop) return;
@@ -110,7 +142,7 @@ export function GuidedTour() {
     measure();
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [active, stop]);
+  }, [active, stop, view]);
 
   useEffect(() => {
     if (!active) return;
@@ -130,9 +162,16 @@ export function GuidedTour() {
   // Re-measure if the layout shifts (e.g. More expands).
   useEffect(() => {
     if (!active) return;
-    const timer = setInterval(() => setTick((tick) => tick + 1), 500);
+    const timer = setInterval(() => {
+      setTick((tick) => tick + 1);
+      // The spot itself can move or appear late (a chat that has just opened).
+      if (stop) setRect((shown) => {
+        const next = rectOf(stop.target);
+        return shown && next && shown.left === next.left && shown.top === next.top && shown.width === next.width && shown.height === next.height ? shown : next;
+      });
+    }, 500);
     return () => clearInterval(timer);
-  }, [active]);
+  }, [active, stop]);
 
   if (!active || !stop || !rect || stops.length === 0) return null;
 

@@ -41,5 +41,5 @@ Signed-off-by: Your Name <your@email.example>
 
 Do not publish a suspected vulnerability containing live credentials or
 private user data in an issue. Contact the maintainers privately before sharing
-sensitive details. A dedicated security-reporting route will be documented
-before the repository becomes public.
+sensitive details: on this repository's GitHub page, open the Security tab and
+choose "Report a vulnerability". That report is visible only to the maintainers.

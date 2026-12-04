@@ -1,6 +1,6 @@
 // Derived from OSS-UI (https://github.com/letta-ai/letta-oss-ui, Apache-2.0, commit c01d155), modified by Hearthside.
 import { create } from "zustand";
-import type { ChatPreference, ChatPreferencePatch, ConversationExecutionState, ConversationExecutionTarget, ConversationMoveState, Looks, ReasoningEffort, TurnActivityPhase } from "@hearthside/ipc-contract";
+import type { ExecutionPlace, ChatPreference, ChatPreferencePatch, ConversationExecutionState, ConversationExecutionTarget, ConversationMoveState, Looks, ReasoningEffort, TurnActivityPhase } from "@hearthside/ipc-contract";
 import { prepareAskUserQuestionNotif } from "@letta-ai/letta-code/ask-user-question";
 import { MAX_ATTACHMENTS, readAttachments } from "./lib/attachments";
 import { isChannelAttempt, pendingChannelCallIds } from "./lib/channel-delivery";
@@ -33,6 +33,9 @@ import type {
 } from "./types";
 
 const api = window.bridge;
+let memoryRequest = 0;
+export function memoryRequestRevision(): number { return memoryRequest; }
+const memoryChecks = new Map<string, Promise<void>>();
 let memoryRefresh: ReturnType<typeof setTimeout> | null = null;
 let attachmentGeneration = 0;
 const historyRequests = new Map<string, number>();
@@ -90,6 +93,7 @@ export type ChatState = {
   /** A move request in flight, and why the last one never got sent. */
   moveSending?: boolean;
   moveError?: string | null;
+  moveAttempt?: number;
   error: string | null;
   approvals: ApprovalRequest[];
   /** Hearthside: messages waiting to send when the current turn ends. */
@@ -183,6 +187,12 @@ function backendKey(settings: AppSettings | null): string {
 }
 
 export type MemoryState = {
+  agentId?: string;
+  epoch?: number;
+  syncPaused?: true;
+  localSnapshot?: true;
+  checking?: boolean;
+  localStatus?: string;
   loading: boolean;
   error: string | null;
   /** False for agents that do not use file-based memory. */
@@ -295,6 +305,7 @@ type AppState = {
    * conversation gets its next destination recorded and is not moved at all.
    */
   moveConversation: (conversationId: string, placeId: string) => Promise<void>;
+  refreshExecutionPlaces: (conversationId: string, accept?: () => boolean) => Promise<ExecutionPlace[]>;
   bootstrap: () => Promise<void>;
   handleEvent: (event: AppEvent) => void;
   refreshAgents: () => Promise<void>;
@@ -304,6 +315,7 @@ type AppState = {
   updateAgent: (update: AgentUpdate) => Promise<AgentSummary>;
   deleteAgent: () => Promise<void>;
   openChat: (conversationId: string | null, focusMessageId?: string) => void;
+  openPresence: () => void;
   /** Hearthside: list this companion's read-only history parts. */
   loadHistoryVolumes: () => Promise<void>;
 
@@ -347,7 +359,6 @@ type AppState = {
     fields: Record<string, string>;
   }) => Promise<void>;
   disconnectProvider: (input: { providerId: string; providerName?: string }) => Promise<void>;
-  openPresence: () => void;
   openMemory: () => void;
   openSkills: () => void;
   openSchedules: () => void;
@@ -358,6 +369,7 @@ type AppState = {
   openCalendar: () => void;
   openFiles: () => void;
   loadMemory: () => Promise<void>;
+  recheckMemory: () => Promise<void>;
   saveMemoryFile: (path: string, content: string, target?: { agentId: string; epoch: number; file: Pick<MemoryFile, "path">; original?: string }) => Promise<void>;
   deleteMemoryFile: (path: string) => Promise<void>;
   openSettings: (tab: SettingsTab) => void;
@@ -566,6 +578,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  // Reading the list never clears why the last choice was refused. It used
+  // to, once the read came back: and the list is read again on opening the
+  // menu (where that reason is shown), on every channel-service status and on
+  // the execution event the refusal itself causes, so the reason was gone
+  // before it could be read. The next attempt clears it (moveConversation).
+  refreshExecutionPlaces: async (conversationId) => api.listExecutionPlaces(conversationId),
+
   moveConversation: async (conversationId, placeId) => {
     const chat = get().chats[conversationId];
     if (get().connection?.status !== "ready" || chat?.moveSending) return;
@@ -575,7 +594,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (moveInFlight(chat?.move) && !isRetryOfSamePlace(chat?.move, placeId)) return;
     const epoch = get().backendEpoch;
     const identity = get().backendIdentity;
-    set((state) => patchChat(state, conversationId, () => ({ moveSending: true, moveError: null })));
+    set((state) => patchChat(state, conversationId, (current) => ({ moveSending: true, moveError: null, moveAttempt: (current.moveAttempt ?? 0) + 1 })));
     try {
       const outcome = await api.moveConversation(conversationId, placeId);
       if (get().backendEpoch !== epoch) return;
@@ -648,6 +667,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         break;
       }
       case "turn.detached":
+        noteTurnChange(event.conversationId);
         set((state) => patchChat(state, event.conversationId, () => ({ running: false, liveChannelCallIds: [], activity: null, activityPhase: null, activityDetail: null, approvals: [], approvalSending: null, approvalError: null, stopRequested: false, queuePaused: true, queuePauseReason: "detached" })));
         break;
       case "turn.started":
@@ -713,6 +733,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         break;
       }
       case "turn.finished": {
+        noteTurnChange(event.conversationId);
         const before = get().chats[event.conversationId];
         // Hearthside: after Stop or an error the queue waits for the person.
         const hold = Boolean(event.error) || Boolean(before?.queuePaused) || Boolean(before?.stopRequested);
@@ -735,7 +756,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         // Hearthside: tell the person it finished, if they weren't watching this chat.
         // An error already shows in the chat itself and is not good news to announce.
         if (!event.error) set((state) => markUnread(state, event.conversationId, "replied"));
-        if (!hold) flushQueue(event.conversationId);
+        if (!hold) {
+          flushQueue(event.conversationId);
+          // The main process has just published execution for this chat. If
+          // what it said is still in the way, nothing pushes the correction:
+          // ask again in a while.
+          recheckExecutionGate(event.conversationId);
+        }
         // Hearthside: after an error, show what Letta actually holds for this chat (the reply may
         // have been retried, or carried on somewhere else), quietly.
         if (event.error && before?.loaded) void get().loadHistory(event.conversationId, undefined, true);
@@ -939,10 +966,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const conversations = await api.listConversations(agentId);
       if (get().agentId === agentId && get().backendEpoch === epoch) {
+        // Selecting a companion lands on Presence, which offers its main chat.
+        // Nothing is opened here: the only way to be on the chat view by now is
+        // to have pressed "New chat" while the list loaded, and replacing that
+        // with the main chat would undo what was just asked for.
         set({ conversations, conversationsLoaded: true });
-        // Hearthside: open the agent's main chat, its ongoing conversation, by default.
-        const main = conversations.find((item) => item.main);
-        if (main && get().activeId === null && get().view === "chat") get().openChat(main.id);
       }
     } catch (error) {
       if (get().agentId === agentId && get().backendEpoch === epoch) {
@@ -1026,10 +1054,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   deleteAgent: async () => {
     const { agentId } = get();
     if (!agentId) return;
-    await api.deleteAgent(agentId);
+    // Answers with something to say only when the companion was deleted but
+    // folders of it were left behind (see the main handler). That is still a
+    // finished delete: it used to arrive as a failure, which left the deleted
+    // companion selected with its settings open.
+    const outcome = (await api.deleteAgent(agentId)) as unknown as { notice?: unknown } | null | undefined;
     set({ agentSettingsOpen: false });
     // Picks another agent, or shows the "create your first agent" screen.
     await get().refreshAgents();
+    if (outcome && typeof outcome.notice === "string" && outcome.notice) set({ notice: outcome.notice });
   },
 
   openChat: (conversationId, focusMessageId) => {
@@ -1202,6 +1235,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     const requestId = (historyRequests.get(conversationId) ?? 0) + 1;
     historyRequests.set(conversationId, requestId);
     const valid = () => get().backendEpoch === epoch && historyRequests.get(conversationId) === requestId;
+    // History says whether a reply was running when the main process answered.
+    // A reply that started or ended in this window since the question was asked
+    // is newer than that answer.
+    const turnsAtRequest = turnChanges(conversationId);
     const pageSize = Math.max(1, Math.min(HISTORY_MAX, limit ?? HISTORY_PAGE));
     // Hearthside: a quiet refresh (channel messages) doesn't show a loading state.
     if (!quiet) set((state) => patchChat(state, conversationId, () => ({ loading: true, limit: pageSize })));
@@ -1221,8 +1258,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         history = await api.loadHistory(conversationId, HISTORY_MAX);
         if (!valid()) return;
       }
+      const overtaken = turnChanges(conversationId) !== turnsAtRequest;
+      // A reply this window never saw start (it was already running when the
+      // chat was read) is known only from history, and only history ends it.
+      if (!overtaken && history.running && !get().chats[conversationId]?.running) turnsFromHistory.add(conversationId);
       set((state) =>
         patchChat(state, conversationId, (chat) => {
+          const running = overtaken ? chat.running : history.running;
           const keepsFocus = quiet && state.focus?.conversationId === conversationId && !historyConnects(history.rows, chat.rows);
           const rows = options?.before ? prependHistory(history.rows, chat.rows) : options?.around ? history.rows : keepsFocus
             ? prependHistory(chat.rows, history.rows) : mergeHistory(history.rows, chat.rows);
@@ -1233,7 +1275,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           const takeCursor = Boolean(options) || chat.nextBefore === undefined || (!quiet && limit !== undefined) || replaced;
           return {
             rows,
-            liveChannelCallIds: history.running ? pendingChannelCallIds(rows, new Set(chat.liveChannelCallIds)) : [],
+            liveChannelCallIds: running ? pendingChannelCallIds(rows, new Set(chat.liveChannelCallIds)) : [],
             messageKeys: options?.around ? history.messageKeys : { ...chat.messageKeys, ...history.messageKeys },
             loaded: true,
             loading: false,
@@ -1244,14 +1286,21 @@ export const useAppStore = create<AppState>((set, get) => ({
               ? history.hasMore && (!options?.before || (history.nextBefore !== options.before && !chat.historyCursors?.includes(history.nextBefore ?? "")))
               : chat.hasMore,
             historyCursors: options?.around || replaced ? [] : options?.before ? [...(chat.historyCursors ?? []), options.before] : chat.historyCursors,
-            running: history.running,
-            activity: history.running ? (chat.activity ?? history.activity) : null,
-            ...(history.running ? {} : { activityPhase: null, activityDetail: null }),
-            approvals: history.approvals,
+            running,
+            activity: running ? (chat.activity ?? history.activity) : null,
+            ...(running ? {} : { activityPhase: null, activityDetail: null }),
+            approvals: overtaken ? chat.approvals : history.approvals,
             usage: history.usage ?? chat.usage,
           };
         }),
       );
+      // Such a reply may have no "finished" event to release what was written
+      // behind it. Only then: a command this window is running is not a reply
+      // the main process reports, and nothing may be sent into the middle of it.
+      if (!overtaken && !history.running && turnsFromHistory.delete(conversationId)) {
+        flushQueue(conversationId);
+        recheckExecutionGate(conversationId);
+      }
     } catch (error) {
       if (!valid()) return;
       // Hearthside: a background refresh that fails stays quiet; the next one tries again.
@@ -1288,13 +1337,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     // A new explicit Send is not a retry of historical work. An empty queue's old
     // hold must not poison it, but never release older held inputs or a pending Stop.
     if (rawText.trim() || extra.length || get().attachments[composerKey(get())]?.length) {
-      if (executionChat?.queuePaused && executionChat.queue.length === 0 && !offline &&
-          !executionChat.stopRequested && !executionChat.executionSaving &&
-          executionChat.execution?.status !== "blocked" && !executionChat.execution?.requiresDestination &&
-          !executionChat.execution?.pendingDelivery) {
-        set((state) => patchChat(state, composerKey(state), () => ({ queuePaused: false, queuePauseReason: undefined })));
-        executionChat = get().chats[composerKey(get())];
-      }
+      // (Under a live gate only the holds left on every chat are dropped; see dropStaleEmptyHold.)
+      if (dropStaleEmptyHold(composerKey(get()))) executionChat = get().chats[composerKey(get())];
     }
     const deliveryHeld = offline || executionChat?.execution?.status === "blocked" ||
       executionChat?.execution?.pendingDelivery || executionChat?.executionSaving || executionChat?.queuePaused || executionChat?.stopRequested;
@@ -1364,6 +1408,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         queuePaused: offline || Boolean(c.stopRequested) || c.queuePaused,
         queuePauseReason: offline ? "offline" : c.stopRequested ? "stopped" : c.queuePauseReason })));
       flushQueue(activeId);
+      recheckExecutionGate(activeId);
       return;
     }
     await dispatch(activeId, message, (held) =>
@@ -1414,18 +1459,23 @@ export const useAppStore = create<AppState>((set, get) => ({
     );
     const state = get();
     const message: QueuedMessage = { id: crypto.randomUUID(), agentId: state.agentId ?? undefined, text, attachments: [], cwd: selectCwd(state, activeId) };
-    const chat = state.chats[activeId];
+    // An old hold on an empty queue covers nothing, and must not keep an answer
+    // the agent is waiting for behind "Send now".
+    dropStaleEmptyHold(activeId);
+    const chat = get().chats[activeId];
     const offline = state.connection?.status !== "ready";
     // The same holds an ordinary message respects. An answer used to skip all
     // of them, and offline it simply vanished with nothing said.
     const held = offline || chat?.execution?.status === "blocked" || Boolean(chat?.execution?.pendingDelivery) || Boolean(chat?.execution?.requiresDestination)
       || Boolean(chat?.executionSaving) || Boolean(chat?.queuePaused) || Boolean(chat?.stopRequested);
-    if (chat?.running || held) {
+    if (chat?.running || held || retryWaits.has(activeId)) {
       // Answers jump the queue: the agent is waiting on them.
       set((current) => ({
         ...patchChat(current, activeId, (c) => ({ queue: [message, ...c.queue] })),
         ...(offline ? { notice: "You're offline, so your answer is waiting in the queue. It goes as soon as you're connected again." } : {}),
       }));
+      flushQueue(activeId);
+      recheckExecutionGate(activeId);
     } else {
       // An answer that didn't go is kept at the head of the queue rather than dropped.
       void dispatch(activeId, message, () => set((current) => patchChat(current, activeId, (c) => ({
@@ -1539,12 +1589,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         return { queue, queuePaused: chat.queuePaused && queue.length > 0, queuePauseReason: queue.length ? chat.queuePauseReason : undefined };
       }),
     );
+    sendRetries.delete(id);
+    if (retryWaits.get(activeId)?.messageId === id) {
+      // The message being waited for is gone; what was behind it need not wait.
+      cancelRetryWait(activeId);
+      flushQueue(activeId);
+    }
   },
 
   sendQueueNow: () => {
     const activeId = composerKey(get());
     if (get().connection?.status !== "ready" || !get().chats[activeId]?.queue.length || get().chats[activeId]?.queue.some((item) => item.deliveryUnconfirmed) || get().chats[activeId]?.execution?.status === "blocked" || get().chats[activeId]?.execution?.requiresDestination || get().chats[activeId]?.execution?.pendingDelivery || get().chats[activeId]?.executionSaving || get().chats[activeId]?.stopRequested) return;
     set((state) => patchChat(state, activeId, () => ({ queuePaused: false, queuePauseReason: undefined })));
+    cancelRetryWait(activeId);
     flushQueue(activeId);
   },
 
@@ -1715,7 +1772,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   openPresence: () => {
     set({ view: "presence" });
-    void get().loadMemory();
+    if (get().memory === null) void get().loadMemory();
   },
   openSkills: () => set({ view: "skills" }),
   openSchedules: () => set({ view: "schedules" }),
@@ -1732,23 +1789,61 @@ export const useAppStore = create<AppState>((set, get) => ({
   loadMemory: async () => {
     const { agentId, backendEpoch } = get();
     if (!agentId) return;
-    set((state) => ({
-      memory: { ...(state.memory ?? { enabled: true, files: [] }), loading: true, error: null },
-    }));
+    const cached = get().memory;
+    const previous = cached?.agentId === agentId && cached.epoch === backendEpoch ? cached : null;
+    // A paused view is re-read like any other (Refresh, memory.updated,
+    // turn.finished): the runtime answers a dirty checkout from the local files
+    // without pulling, so Files and Web show what is there now rather than the
+    // snapshot from when the pause began. It is also the way out when the
+    // verified local check cannot complete.
+    const request = ++memoryRequest;
+    const current = () => request === memoryRequest && get().agentId === agentId && get().backendEpoch === backendEpoch;
+    const empty = { agentId, epoch: backendEpoch, enabled: true, files: [] };
+    set({ memory: { ...(previous ?? empty), loading: true, error: null } });
     try {
       const overview = await api.listMemory(agentId);
-      if (get().agentId === agentId && get().backendEpoch === backendEpoch) set({ memory: { ...overview, loading: false, error: null } });
-    } catch (error) {
-      if (get().agentId !== agentId || get().backendEpoch !== backendEpoch) return;
-      set((state) => ({
-        memory: {
-          enabled: state.memory?.enabled ?? true,
-          files: state.memory?.files ?? [],
-          loading: false,
-          error: errorMessage(error),
-        },
-      }));
+      if (current()) set({ memory: { ...empty, ...overview, loading: false, error: null } });
+    } catch {
+      // A rejected overview is not a readable local snapshot. Never surface raw
+      // Git/IPC diagnostics (they can contain paths or remote credentials).
+      if (!current()) return;
+      // A paused snapshot that could not be refreshed stays readable and read-only.
+      if (previous?.syncPaused) set({ memory: { ...previous, loading: false, checking: false, error: null, localStatus: "Safe local status is unavailable. Check the connection and try again; memory remains read-only." } });
+      else set({ memory: { ...empty, loading: false, error: "Memory is unavailable right now. Try refreshing." } });
     }
+  },
+
+  recheckMemory: () => {
+    const { agentId, backendEpoch, memory } = get();
+    if (!agentId || !memory?.syncPaused || memory.loading) return Promise.resolve();
+    const key = `${backendEpoch}:${agentId}`;
+    const existing = memoryChecks.get(key);
+    if (existing) return existing;
+    const request = memoryRequest;
+    const current = () => get().agentId === agentId && get().backendEpoch === backendEpoch && memoryRequest === request;
+    set({ memory: { ...memory, checking: true, localStatus: "Checking local Git state…" } });
+    const pending = (async () => {
+      try {
+        const { status, overview } = await api.checkMemoryStatus(agentId);
+        if (!current()) return;
+        if (status === "clean") {
+          // Main keeps the inspection and local-only overview on one connection
+          // lease. Never unlock an old snapshot based on a clean hint alone.
+          if (!overview || overview.syncPaused) throw new Error("Missing verified clean overview");
+          set({ memory: { agentId, epoch: backendEpoch, ...overview, loading: false, error: null } });
+          return;
+        }
+        const message = status === "review_blocked" ? "A reviewed save has an unresolved or unreadable receipt. Check its outcome and Git history; memory remains read-only. Do not repeat the save."
+          : status === "conflict" ? "A Git conflict or unfinished operation needs review. Resolve it while preserving existing work, then check again."
+          : status === "busy" ? "Memory is in use or a Git lock remains. Wait for active work to finish, then check again."
+          : "Local memory has uncommitted changes. Their ownership cannot be assumed; review and commit only owned work with validation and hooks, then check again.";
+        set({ memory: { ...get().memory!, checking: false, localStatus: message } });
+      } catch {
+        if (current()) set({ memory: { ...get().memory!, checking: false, localStatus: "Safe local status is unavailable. Check the connection and try again; memory remains read-only." } });
+      }
+    })().finally(() => { if (memoryChecks.get(key) === pending) memoryChecks.delete(key); });
+    memoryChecks.set(key, pending);
+    return pending;
   },
 
   saveMemoryFile: async (path, content, target) => {
@@ -1760,6 +1855,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           (target && (target.agentId !== agentId || target.epoch !== backendEpoch || target.file.path !== path))) {
         throw new Error("The memory destination changed. Your edit has not been saved.");
       }
+      if (state.memory?.syncPaused) throw new Error("Memory is read-only while sync is paused.");
       if (target && !state.memory?.files.some((file) => file.path === path)) {
         throw new Error("This memory file no longer exists. Your edit has not been saved.");
       }
@@ -1769,6 +1865,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       // Refresh before writing, so a disappeared file is not silently recreated.
       const overview = await api.listMemory(agentId);
       validate();
+      if (overview.syncPaused) throw new Error("Memory is read-only while sync is paused.");
       if (!overview.files.some((file) => file.path === path)) {
         throw new Error("This memory file no longer exists. Your edit has not been saved.");
       }
@@ -1781,6 +1878,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   deleteMemoryFile: async (path) => {
     const { agentId } = get();
     if (!agentId) return;
+    if (get().memory?.syncPaused) throw new Error("Memory is read-only while sync is paused.");
     await api.deleteMemoryFile(agentId, path);
     await get().loadMemory();
   },
@@ -1974,11 +2072,162 @@ function resumeAfterDestination(conversationId: string, epoch: number, identity:
   flushQueue(conversationId);
 }
 
+/**
+ * Holds that are put on a chat whether or not anything was waiting in it. They
+ * keep what was queued at that moment for the person to release; on an empty
+ * queue they keep nothing, and must not hold a message written afterwards.
+ */
+function coversOnlyWhatWasQueued(reason: ChatState["queuePauseReason"]): boolean {
+  return reason === "offline" || reason === "detached" || reason === "device-change";
+}
+
+/** Replies this window has seen start (by sending) or end, per chat. */
+const turnCounts = new Map<string, number>();
+/** Chats whose reply in progress is known only from history; see loadHistory. */
+const turnsFromHistory = new Set<string>();
+
+function noteTurnChange(conversationId: string): void {
+  turnCounts.set(conversationId, (turnCounts.get(conversationId) ?? 0) + 1);
+  turnsFromHistory.delete(conversationId);
+}
+
+/** Changes whenever a reply starts or ends in this window; see loadHistory. */
+function turnChanges(conversationId: string): string {
+  return `${turnCounts.get(conversationId) ?? 0}:${useAppStore.getState().chats[conversationId]?.running ? 1 : 0}`;
+}
+
+/**
+ * Drop a hold that is on a chat with nothing queued, before something new is
+ * written into it. Returns whether it did.
+ *
+ * With nothing gating delivery any such hold goes: a new explicit Send is not a
+ * retry of old work. While delivery is gated, only the holds that are left on a
+ * chat whether or not anything was waiting are dropped; a hold after a delivery
+ * check keeps its "Send now". Never offline, and never while Stop is pending.
+ */
+function dropStaleEmptyHold(key: string): boolean {
+  const state = useAppStore.getState();
+  const chat = state.chats[key];
+  if (!chat?.queuePaused || chat.queue.length > 0 || state.connection?.status !== "ready" || chat.stopRequested) return false;
+  const gated = Boolean(chat.executionSaving) || chat.execution?.status === "blocked" ||
+    Boolean(chat.execution?.requiresDestination) || Boolean(chat.execution?.pendingDelivery);
+  if (gated && !coversOnlyWhatWasQueued(chat.queuePauseReason)) return false;
+  useAppStore.setState((current) => patchChat(current, key, () => ({ queuePaused: false, queuePauseReason: undefined })));
+  return true;
+}
+
+/**
+ * How long to wait before sending again an input the main process proved never
+ * left and said to "retry-later" (Letta's status for the chat had not settled,
+ * or could not be read). After the last of these it waits for the person.
+ */
+const SEND_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 20_000];
+/** How many times each such input has been put back, by its id (which is also its client message id). */
+const sendRetries = new Map<string, number>();
+/** Chats whose queue is waiting out one of those delays, and for which message. */
+const retryWaits = new Map<string, { messageId: string; timer: ReturnType<typeof setTimeout> }>();
+
+function cancelRetryWait(key: string): void {
+  const wait = retryWaits.get(key);
+  if (!wait) return;
+  clearTimeout(wait.timer);
+  retryWaits.delete(key);
+}
+
+/**
+ * Put a "retry-later" input back at the head of its queue, with no hold, and
+ * try the queue again after the next delay. False when it has had its tries.
+ *
+ * The retry is an ordinary flushQueue: Stop, an error, a disconnection or any
+ * other hold that arrives meanwhile stops it exactly as it stops any queued
+ * message, and nothing behind this message is sent before it.
+ */
+function retrySendLater(key: string, message: QueuedMessage): boolean {
+  const tried = sendRetries.get(message.id) ?? 0;
+  if (tried >= SEND_RETRY_DELAYS_MS.length) return false;
+  sendRetries.set(message.id, tried + 1);
+  useAppStore.setState((current) => patchChat(current, key, (chat) => ({
+    queue: chat.queue.some((item) => item.id === message.id) ? chat.queue : [message, ...chat.queue],
+  })));
+  cancelRetryWait(key);
+  const timer = setTimeout(() => {
+    if (retryWaits.get(key)?.timer === timer) retryWaits.delete(key);
+    flushQueue(key);
+  }, SEND_RETRY_DELAYS_MS[tried]);
+  (timer as { unref?: () => void }).unref?.();
+  retryWaits.set(key, { messageId: message.id, timer });
+  return true;
+}
+
+/**
+ * A fallback, and a slow one: after 5, 10, 20, 40 and 60 seconds, then no more
+ * until something queues, finishes or loads in the chat again.
+ */
+const GATE_RECHECK_DELAYS_MS = [5_000, 10_000, 20_000, 40_000, 60_000];
+const gateChecks = new Map<string, { timer: ReturnType<typeof setTimeout> | null; asking: boolean; asked: number }>();
+
+/**
+ * Nothing holds this queue but what the main process last said about where the
+ * chat runs: no Stop, no error, no disconnection, nothing unconfirmed, no send
+ * being retried and no reply in progress. That is a gate, not a hold, and it
+ * opens by itself.
+ */
+function waitsOnlyOnExecution(conversationId: string): boolean {
+  const state = useAppStore.getState();
+  const chat = state.chats[conversationId];
+  if (isNewChatKey(conversationId) || state.connection?.status !== "ready" || !chat?.queue.length) return false;
+  if (chat.queuePaused || chat.running || chat.stopRequested || chat.executionSaving || chat.queue.some((item) => item.deliveryUnconfirmed)) return false;
+  const execution = chat.execution;
+  return Boolean(execution && (execution.status === "blocked" || execution.requiresDestination || execution.pendingDelivery));
+}
+
+/**
+ * Ask the main process about execution again while a queue waits only on it.
+ *
+ * The queue is released by the "conversation.execution" event that says the
+ * gate is gone, and the main process publishes one as a Cloud reply finishes.
+ * But what it publishes then can itself be the gate ("Letta is busy with this
+ * chat", a status that could not be read), and nothing pushes the correction
+ * when that passes. The read is the same read-only check made when a chat is
+ * opened; it sends nothing, and what it reports goes through flushQueue with
+ * every hold intact.
+ */
+function recheckExecutionGate(conversationId: string, again = false): void {
+  const known = gateChecks.get(conversationId);
+  if (!waitsOnlyOnExecution(conversationId)) {
+    if (known?.timer) clearTimeout(known.timer);
+    gateChecks.delete(conversationId);
+    return;
+  }
+  const check = known ?? { timer: null, asking: false, asked: 0 };
+  gateChecks.set(conversationId, check);
+  if (!again && !check.timer && !check.asking) check.asked = 0;
+  if (check.asking || check.timer || check.asked >= GATE_RECHECK_DELAYS_MS.length) return;
+  check.timer = setTimeout(() => {
+    check.timer = null;
+    if (gateChecks.get(conversationId) !== check) return;
+    if (!waitsOnlyOnExecution(conversationId)) {
+      gateChecks.delete(conversationId);
+      return;
+    }
+    check.asking = true;
+    check.asked += 1;
+    void useAppStore.getState().refreshExecution(conversationId, { background: true }).catch(() => undefined).then(() => {
+      check.asking = false;
+      // Its answer has already released the queue if it could.
+      if (gateChecks.get(conversationId) === check) recheckExecutionGate(conversationId, true);
+    });
+  }, GATE_RECHECK_DELAYS_MS[check.asked]);
+  (check.timer as { unref?: () => void }).unref?.();
+}
+
 /** Send the next queued message of a chat, if it is idle. */
 function flushQueue(conversationId: string): void {
   const state = useAppStore.getState();
   const chat = state.chats[conversationId];
   const next = chat?.queue.find((item) => !isNewChatKey(conversationId) || !item.agentId || item.agentId === state.agentId);
+  // A "retry-later" input is at the head, waiting out its delay; nothing overtakes it.
+  if (retryWaits.has(conversationId)) return;
   if (state.connection?.status !== "ready" || !chat || !next || chat.queue.some((item) => item.deliveryUnconfirmed) || chat.running || chat.stopRequested || chat.queuePaused || chat.execution?.status === "blocked" || chat.execution?.requiresDestination || chat.execution?.pendingDelivery || chat.executionSaving ||
       (isNewChatKey(conversationId) && state.pendingFirstMessage)) return;
   useAppStore.setState((state) => patchChat(state, conversationId, (c) => ({ queue: c.queue.filter((item) => item !== next) })));
@@ -2010,6 +2259,7 @@ async function dispatch(conversationId: string | null, message: QueuedMessage, o
   };
 
   if (conversationId) {
+    noteTurnChange(conversationId);
     set((current) =>
       patchChat(current, conversationId, (chat) => ({
         rows: upsertRows(chat.rows, [userRow]),
@@ -2034,6 +2284,7 @@ async function dispatch(conversationId: string | null, message: QueuedMessage, o
     !followsOwner && message.reasoningEffort && (sendModel || message.reasoningEffort !== inChat?.effort) ? message.reasoningEffort : undefined;
   let definitelyNotSubmitted = false;
   let destinationRequired = false;
+  let retryLater = false;
   try {
     const conversation = await api.sendMessage({
       agentId,
@@ -2058,11 +2309,14 @@ async function dispatch(conversationId: string | null, message: QueuedMessage, o
       // Never read out of the error text: only this exact value may later let the
       // person's own message go on once they have chosen a destination.
       destinationRequired = definitelyNotSubmitted && conversation.reason === "destination-required";
+      // Likewise typed, and likewise only on an input proved never to have left.
+      retryLater = definitelyNotSubmitted && conversation.reason === "retry-later";
       throw new Error(definitelyNotSubmitted ? conversation.error : "Delivery response could not be verified.");
     }
     if (typeof conversation.id !== "string" || typeof conversation.agentId !== "string") {
       throw new Error("Delivery response could not be verified.");
     }
+    sendRetries.delete(message.id);
     if (get().backendEpoch !== epoch) {
       // The message was accepted, so its placeholder has done its job. Left
       // set, it showed "Starting" on the new-chat screen and silently
@@ -2110,8 +2364,12 @@ async function dispatch(conversationId: string | null, message: QueuedMessage, o
         ...patchChat(current, conversationId, () => ({ queuePaused: true, queuePauseReason: "delivery" })) }));
       return;
     }
+    // Sent again by itself shortly, with the same client message id: nothing to
+    // tell the person yet. Only in the chat, account and connection it was sent in.
+    const retrying = retryLater && conversationId !== null && get().backendEpoch === epoch &&
+      (sendRetries.get(message.id) ?? 0) < SEND_RETRY_DELAYS_MS.length;
     set((current) => ({
-      notice: errorMessage(error),
+      ...(retrying ? {} : { notice: errorMessage(error) }),
       ...(conversationId
         ? patchChat(current, conversationId, (chat) => ({
             rows: chat.rows.filter((row) => rowIdentity(row) !== rowIdentity(userRow)),
@@ -2123,6 +2381,9 @@ async function dispatch(conversationId: string | null, message: QueuedMessage, o
     // not-submitted result instead returns the same item to the held unsent queue.
     message.deliveryUnconfirmed = !definitelyNotSubmitted;
     message.heldReason = destinationRequired ? "destination-required" : undefined;
+    if (retrying && conversationId && retrySendLater(conversationId, message)) return;
+    // Out of tries, or not that case: it waits for the person, as before.
+    sendRetries.delete(message.id);
     onFailure(message.heldReason);
   }
 }

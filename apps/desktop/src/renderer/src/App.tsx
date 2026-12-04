@@ -3,6 +3,7 @@ import { useEffect } from "react";
 import { AgentSettingsDialog } from "./components/AgentSettingsDialog";
 import { ChatView } from "./components/ChatView";
 import { PresenceView } from "./components/PresenceView";
+import { showsPresence } from "./components/presence-state";
 import { MemoryView } from "./components/MemoryView";
 import { SkillsView } from "./components/SkillsView";
 import { SchedulesView } from "./components/SchedulesView";
@@ -98,6 +99,12 @@ export default function App() {
   const view = useAppStore((state) => state.view);
   // Keyed by agent so switching agents starts the memory view fresh.
   const agentId = useAppStore((state) => state.agentId);
+  // Presence is a companion's home. With none selected (still starting, not
+  // connected, no model yet, no companion yet) the chat view's own screens say
+  // what to do next, as they always have.
+  const hasCompanion = useAppStore((state) => state.agentId !== null && state.agents.some((agent) => agent.id === state.agentId));
+  // A new connection (signing in again, another account) starts Presence fresh too.
+  const backendEpoch = useAppStore((state) => state.backendEpoch);
   // Hearthside: text size scales the whole UI (sizes are rem-based).
   const textSize = useAppStore((state) => state.settings?.textSize ?? "medium");
   useEffect(() => {
@@ -144,7 +151,7 @@ export default function App() {
   return (
     <div className="flex h-screen overflow-hidden bg-surface text-ink-900">
       <Sidebar />
-      {view === "presence" ? <PresenceView key={agentId} /> : view === "memory" ? <MemoryView key={agentId} /> : view === "skills" ? <SkillsView key={agentId} /> : view === "schedules" ? <SchedulesView key={agentId} /> : view === "calendar" ? <CalendarView key={agentId} /> : view === "channels" ? <ChannelsView key={agentId} /> : view === "connectors" ? <ConnectorsView key={agentId} /> : view === "files" ? <FilesView /> : <ChatView />}
+      {showsPresence(view, hasCompanion) ? <PresenceView key={`${backendEpoch}:${agentId}`} /> : view === "presence" ? <ChatView /> : view === "memory" ? <MemoryView key={agentId} /> : view === "skills" ? <SkillsView key={agentId} /> : view === "schedules" ? <SchedulesView key={agentId} /> : view === "calendar" ? <CalendarView key={agentId} /> : view === "channels" ? <ChannelsView key={agentId} /> : view === "connectors" ? <ConnectorsView key={agentId} /> : view === "files" ? <FilesView /> : <ChatView />}
       <SettingsDialog />
       <NewAgentDialog />
       <WelcomeGuide />

@@ -7,6 +7,8 @@ import { HistoryImportDialog } from "./HistoryImportDialog";
 import MDContent from "../render/markdown";
 import { useAppStore } from "../store";
 import { MemoryWeb } from "./MemoryWeb";
+import { MemorySyncStatus } from "./MemorySyncStatus";
+import { MemoryReviewPanel } from "./MemoryReviewPanel";
 import { BackToChat } from "./BackToChat";
 import type { MemoryCommit, MemoryFile } from "../types";
 import { ChevronRightIcon, HistoryIcon, PlusIcon, RefreshIcon, Spinner } from "./icons";
@@ -248,11 +250,18 @@ function saveWidth(width: number): number {
 }
 
 export function MemoryView() {
+  const agentId = useAppStore((state) => state.agentId);
+  const epoch = useAppStore((state) => state.backendEpoch);
+  return <MemorySession key={`${epoch}:${agentId}`} />;
+}
+
+function MemorySession() {
   const agent = useAppStore((state) => state.agents.find((item) => item.id === state.agentId));
   const [importOpen, setImportOpen] = useState(false);
-  const memory = useAppStore((state) => state.memory);
+  const memory = useAppStore((state) => state.memory?.agentId === state.agentId && state.memory?.epoch === state.backendEpoch ? state.memory : null);
   const epoch = useAppStore((state) => state.backendEpoch);
   const loadMemory = useAppStore((state) => state.loadMemory);
+  const recheckMemory = useAppStore((state) => state.recheckMemory);
   const saveMemoryFile = useAppStore((state) => state.saveMemoryFile);
   const deleteMemoryFile = useAppStore((state) => state.deleteMemoryFile);
 
@@ -285,6 +294,31 @@ export function MemoryView() {
     if (event.type === "memory.updated") void loadMemory();
   }), [loadMemory]);
 
+  const syncPaused = Boolean(memory?.syncPaused);
+  useEffect(() => {
+    if (!syncPaused) return;
+    let nextCheck = 0;
+    const check = () => {
+      if (document.visibilityState !== "visible" || Date.now() < nextCheck) return;
+      nextCheck = Date.now() + 5_000;
+      void recheckMemory();
+    };
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [syncPaused, recheckMemory]);
+  const canWrite = Boolean(memory?.enabled && !memory.loading && !memory.error && !syncPaused && agent);
+  useEffect(() => {
+    if (!syncPaused) return;
+    setImportOpen(false);
+    setConfirmingDelete(false);
+    // Keep an already loaded draft available to copy. History and editor loads
+    // need the runtime; only the overview's file bodies are available locally.
+    setMode(current => current.kind === "history" || (current.kind === "edit" && current.original === null) ? { kind: "view" } : current);
+  }, [syncPaused]);
   const files = memory?.files ?? [];
   const target = mode.kind === "edit" || mode.kind === "history" ? mode.target : null;
   // An edit/history session owns its original file, never the current fallback.
@@ -322,7 +356,7 @@ export function MemoryView() {
   const loadingKind = loading ? mode.kind : null;
   const loadingPath = loading ? file?.path : undefined;
   useEffect(() => {
-    if (!agentId || !loadingPath || !loadingKind || !target || targetMissing) return;
+    if (syncPaused || !agentId || !loadingPath || !loadingKind || !target || targetMissing) return;
     let cancelled = false;
     const load =
       loadingKind === "edit"
@@ -355,7 +389,7 @@ export function MemoryView() {
     return () => {
       cancelled = true;
     };
-  }, [agentId, loadingKind, loadingPath, target, targetMissing]);
+  }, [agentId, loadingKind, loadingPath, target, targetMissing, syncPaused]);
 
   const pickVersion = (sha: string) => {
     if (!agentId || !file || mode.kind !== "history" || targetMissing) return;
@@ -371,6 +405,8 @@ export function MemoryView() {
   };
 
   const run = async (action: () => Promise<void>, after: () => void) => {
+    const current = useAppStore.getState();
+    if (!canWrite || current.agentId !== agentId || current.backendEpoch !== epoch || current.memory?.syncPaused) return;
     setBusy(true);
     setError(null);
     try {
@@ -430,9 +466,13 @@ export function MemoryView() {
         </div>}
       />
 
+      {syncPaused && <MemorySyncStatus checking={memory?.checking} loading={Boolean(memory?.loading)} detail={memory?.localStatus} check={recheckMemory} />}
+      {!syncPaused && memory?.localSnapshot && <p role="status" className="border-b border-border px-5 py-2 text-sm">Showing verified local memory. Remote synchronization has not been verified by this view.</p>}
+      {agentId && <MemoryReviewPanel agentId={agentId} epoch={epoch} />}
       {tab === "web" && agentId ? (
         <MemoryWeb
           agentId={agentId}
+          syncPaused={syncPaused}
           files={files}
           loading={!memory || memory.loading}
           error={memory?.error}
@@ -462,7 +502,7 @@ export function MemoryView() {
             <button
               type="button"
               className="button-secondary flex-1"
-              disabled={!memory?.enabled}
+              disabled={!canWrite}
               onClick={() =>
                 leave(() => setMode({ kind: "new", path: "", description: "", draft: "" }))
               }
@@ -473,7 +513,7 @@ export function MemoryView() {
             <button
               type="button"
               aria-label="Refresh"
-              title="Refresh"
+              title="Refresh memory (may sync)"
               onClick={() => void loadMemory()}
               className="rounded-lg p-2 text-muted hover:bg-ink-900/8 hover:text-ink-800 transition-colors"
             >
@@ -483,7 +523,7 @@ export function MemoryView() {
           {/* Hearthside: past ChatGPT/Claude conversations, into history/. */}
           <button
             type="button"
-            disabled={!memory?.enabled || !agent}
+            disabled={!canWrite}
             onClick={() => setImportOpen(true)}
             className="mx-2.5 mb-2 rounded-lg px-2 py-1 text-left text-xs text-accent hover:bg-accent-subtle disabled:opacity-50"
           >
@@ -531,6 +571,7 @@ export function MemoryView() {
                 <span className="text-xs font-medium text-ink-700">File path</span>
                 <input
                   autoFocus
+                  readOnly={syncPaused}
                   value={mode.path}
                   onChange={(event) => setMode({ ...mode, path: event.target.value })}
                   placeholder="project-notes.md"
@@ -545,6 +586,7 @@ export function MemoryView() {
                 <label className="grid gap-1.5">
                   <span className="text-xs font-medium text-ink-700">Description (required)</span>
                   <input
+                    readOnly={syncPaused}
                     value={mode.description}
                     onChange={(event) => setMode({ ...mode, description: event.target.value })}
                     placeholder="One line that tells the companion when to read this file"
@@ -553,7 +595,7 @@ export function MemoryView() {
                 </label>
               )}
               <textarea
-                value={mode.draft}
+                readOnly={syncPaused} value={mode.draft}
                 onChange={(event) => setMode({ ...mode, draft: event.target.value })}
                 placeholder="What should the companion remember?"
                 spellCheck={false}
@@ -576,7 +618,7 @@ export function MemoryView() {
                     <div className="truncate text-xs text-muted">{file.description}</div>
                   )}
                 </div>
-                {mode.kind === "view" && file.kind === "markdown" && (
+                {canWrite && mode.kind === "view" && file.kind === "markdown" && (
                   <button
                     type="button"
                     className="button-secondary"
@@ -585,7 +627,7 @@ export function MemoryView() {
                     Edit
                   </button>
                 )}
-                {mode.kind !== "edit" && (
+                {!syncPaused && mode.kind !== "edit" && (
                   <button
                     type="button"
                     className="button-secondary"
@@ -602,7 +644,7 @@ export function MemoryView() {
                     {mode.kind === "history" ? "Close history" : "History"}
                   </button>
                 )}
-                {mode.kind === "view" &&
+                {canWrite && mode.kind === "view" &&
                   (confirmingDelete ? (
                     <>
                       <button
@@ -648,7 +690,7 @@ export function MemoryView() {
                 ) : mode.kind === "edit" ? (
                   <textarea
                     autoFocus
-                    value={mode.draft}
+                    readOnly={syncPaused} value={mode.draft}
                     onChange={(event) => setMode({ ...mode, draft: event.target.value })}
                     spellCheck={false}
                     className="field min-h-0 flex-1 resize-none font-mono text-[13px] leading-relaxed"
@@ -705,7 +747,7 @@ export function MemoryView() {
                     type="button"
                     className="button-primary"
                     disabled={
-                      busy || Boolean(targetMissing) ||
+                      !canWrite || busy || Boolean(targetMissing) ||
                       (mode.kind === "new" &&
                         (!mode.path.trim() ||
                           (!isIndexFile(newFilePath(mode.path)) && !mode.description.trim()))) ||
@@ -724,7 +766,7 @@ export function MemoryView() {
       </div>
       )}
 
-      {agent && <HistoryImportDialog agentId={agent.id} agentName={agent.name} open={importOpen} onOpenChange={setImportOpen} />}
+      {agent && !syncPaused && <HistoryImportDialog agentId={agent.id} agentName={agent.name} open={importOpen} onOpenChange={setImportOpen} />}
       <Dialog.Root open={pendingLeave !== null} onOpenChange={(open) => !open && setPendingLeave(null)}>
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px]" />

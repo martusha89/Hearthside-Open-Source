@@ -67,9 +67,9 @@ import { type CommandRunHandle, type ObserverClient, runModCommand } from "./mod
 import { forgetModImport } from "./mods/import";
 import { channelServiceStatus, gatewayRequest, setGatewayEventListener, setGatewayTarget } from "./channel-gateway";
 import { onGatewayEvent, releaseArchivedChat, setChatModeHelpers } from "./channel-chat-mode";
-import { botOwner, reconcileBotOwners } from "./channel-owners";
+import { botOwner, hasBotOnRecord, reconcileBotOwners } from "./channel-owners";
 import { applyChannelPermissionMode } from "./channel-permission";
-import { audienceChannelBindings, inventoryChannelAccounts, listChannelRoutes, stopBotsForAgent } from "./channels";
+import { audienceChannelBindings, inventoryChannelAccounts, inspectChannelRoutes, listChannelRoutes, stopBotsForAgent } from "./channels";
 import { HISTORY_TAG } from "./backup/cloud-native";
 import { isRecordedHistoryVolume } from "./backup/history-registry";
 import { agentsAwaitingModel, channelsUsed, gifCustomerId, lastLocalModel, noteLocalModel, setAwaitingModel } from "./settings";
@@ -99,6 +99,7 @@ import { type NativeTeleportReceipt, parseNativeTeleportReceipt, validateNativeT
 import { getMoveRecord, listMoveRecords, moveControls, moveInFlight, moveRevision, moveSettled, moveState, recordObservedMove } from "./teleport-moves";
 import { CLOUD_PLACE_ID, THIS_PC_PLACE_ID, type MoveEnvironment, type ResolvedPlace, current, followMove, listPlaces, markAttached, markUnobserved, refusalFromRoutes, startMove } from "./teleport-move";
 import { type DestinationApproval, type DestinationAttachment, type DestinationRecovery, attachToDestination } from "./teleport-destination";
+import { latestChannelActivity } from "./channel-activity";
 import { APP_PLACE_ID, FOLLOW_PLACE_ID, type ChannelHost, appLocalChannelRefusal, boundChannelRoutes, destinationCapability, placeDeviceId, type PlacesDestination } from "./teleport-places";
 import { resolveCloudDestination } from "./teleport-cloud";
 import { connectedDesktopIdentity } from "./computer-listener";
@@ -120,7 +121,7 @@ import { decodeIntentionsPage, controllerPrompt, markControllerRows } from "./in
 import { isIntentionsStorageError, reportIntentionsStorageError } from "./intentions/storage-errors";
 import { audienceRefusal, conversationAudience } from "./intentions/audience";
 import Letta from "@letta-ai/letta-client";
-import { BUSY_CHECK_MS, BUSY_ELSEWHERE_ACTIVITY, busyFromStatus, explainTurnError, isHandoffError } from "./busy-elsewhere";
+import { BUSY_CHECK_MS, BUSY_ELSEWHERE_ACTIVITY, busyFromStatus, explainTurnError, isHandoffError, onlyBackgroundWork } from "./busy-elsewhere";
 import { rowsToRetire } from "./turn-retry";
 import { type CloudLink, setCloudLink } from "./computer-access";
 import type { ChatScope, CloudAccess } from "./cloud-sandbox";
@@ -608,6 +609,8 @@ export async function disconnect(options: { preserveComputerAccess?: boolean; re
   for (const timer of helperWatches.values()) clearInterval(timer);
   helperWatches.clear();
   conversations.clear();
+  admittedInputs.clear();
+  turnEndedAt.clear();
   usageByConversation.clear();
   lastReplies.clear();
   // Hearthside: a mod file chosen for the runtime that is going away must not
@@ -931,7 +934,13 @@ export async function updateAgent(agentId: string, update: AgentUpdate): Promise
 }
 
 /** Permanently delete an agent, with its memory and conversations. */
-export async function deleteAgent(agentId: string): Promise<void> {
+/**
+ * Delete a companion. Resolves once it is gone. `notice` is something the
+ * person should be told about a deletion that DID happen (folders of its that
+ * couldn't be removed afterwards); it is never a reason to report the delete
+ * as failed, which left the deleted companion on screen with its settings open.
+ */
+export async function deleteAgent(agentId: string): Promise<{ notice: string | null }> {
   const sdk = await ensureClient();
   for (const conversation of [...conversations.values()]) {
     if (conversation.agentId !== agentId) continue;
@@ -952,7 +961,12 @@ export async function deleteAgent(agentId: string): Promise<void> {
   }
   setAwaitingModel(agentId, false);
   if (getSettings().agentId === agentId) setAgentId(null);
-  if (local) removeLocalAgentFiles(agentId);
+  const left = local ? removeLocalAgentFiles(agentId) : [];
+  return {
+    notice: left.length > 0
+      ? `The companion was deleted, but some of its files couldn't be removed (they may be open in another program). You can delete them yourself: ${left.join(", ")}`
+      : null,
+  };
 }
 
 /**
@@ -964,9 +978,12 @@ export async function deleteAgent(agentId: string): Promise<void> {
  * Only folders named exactly for this agent, directly inside the two places
  * that hold them, and never through a link: a folder that turns out to be a
  * link is unlinked, not followed.
+ *
+ * Returns the folders that are still there. The companion itself is already
+ * gone by now, so a folder that won't go is reported, never thrown.
  */
-function removeLocalAgentFiles(agentId: string): void {
-  if (!/^agent-[A-Za-z0-9_-]{1,120}$/.test(agentId)) return;
+function removeLocalAgentFiles(agentId: string): string[] {
+  if (!/^agent-[A-Za-z0-9_-]{1,120}$/.test(agentId)) return [];
   const home = resolveRuntimeHome().home ?? homedir();
   const storage = process.env.LETTA_LOCAL_BACKEND_DIR ?? join(home, ".letta", "lc-local-backend");
   const left: string[] = [];
@@ -982,7 +999,7 @@ function removeLocalAgentFiles(agentId: string): void {
       left.push(target);
     }
   }
-  if (left.length > 0) throw new Error(`The companion was deleted, but some of its files couldn't be removed (they may be open in another program). You can delete them yourself: ${left.join(", ")}`);
+  return left;
 }
 
 // --- Conversations ----------------------------------------------------------
@@ -1075,10 +1092,21 @@ export function mainChatAgent(conversationId: string): string | null {
 
 type WireMessage = { date?: string; created_at?: string } & Record<string, unknown>;
 
-async function listMainChatMessages(agentId: string, limit: number): Promise<WireMessage[]> {
+/**
+ * Hearthside: the channels this companion has lately been reached on, by the
+ * newest message each delivered into its main chat (see channel-activity.ts).
+ * Read-only, and never a reason to fail the page: no answer is an empty one.
+ */
+export async function channelActivity(agentId: string): Promise<Record<string, string>> {
+  if (!agentId) return {};
+  const messages = await listMainChatMessages(agentId, 100).catch(() => [] as WireMessage[]);
+  return latestChannelActivity(messages);
+}
+
+async function listMainChatMessages(agentId: string, limit: number, before?: string): Promise<WireMessage[]> {
   const reply = await request<{ type: string; messages?: WireMessage[] }>("conversation_messages_list", {
     conversation_id: "default",
-    query: { agent_id: agentId, limit, order: "desc" },
+    query: { agent_id: agentId, limit, order: "desc", ...(before ? { before } : {}) },
   });
   return reply.messages ?? [];
 }
@@ -1356,17 +1384,36 @@ export async function latestMessageMark(conversationId: string): Promise<string 
  * not hide previews that were available for the others.
  */
 export async function listConversationPreviews(agentId: string, conversationIds: string[]): Promise<ConversationPreview[]> {
+  // Keep the trust boundary here as well as in IPC: internal callers cannot turn
+  // this into an unbounded history fan-out or sneak duplicate work through.
+  if (conversationIds.length < 1 || conversationIds.length > 5 || new Set(conversationIds).size !== conversationIds.length) {
+    throw new Error("Presence previews require between one and five unique conversations.");
+  }
   const sdk = await ensureClient();
   const previews = await Promise.all(conversationIds.map(async (conversationId): Promise<ConversationPreview | null> => {
     if (await conversationAgent(conversationId) !== agentId) return null;
     try {
       const mainAgent = mainChatAgent(conversationId);
-      const messages = mainAgent
-        ? await listMainChatMessages(mainAgent, 8)
-        : ((await sdk.conversations.listMessages(conversationId, { limit: 8, order: "desc" })) as unknown as { messages: WireMessage[] }).messages;
-      const latest = [...projectHistory(messages as unknown as Parameters<typeof projectHistory>[0])]
-        .reverse()
-        .find((row) => (row.kind === "user" || row.kind === "assistant") && row.source !== "controller" && row.text.trim());
+      const PAGE_SIZE = 8;
+      const MAX_PAGES = 4;
+      const MAX_RECORDS = PAGE_SIZE * MAX_PAGES;
+      let before: string | undefined;
+      let latest: ReturnType<typeof markControllerRows>[number] | undefined;
+      for (let pageNumber = 0, records = 0; pageNumber < MAX_PAGES && records < MAX_RECORDS; pageNumber++) {
+        const result = mainAgent
+          ? { messages: await listMainChatMessages(mainAgent, PAGE_SIZE, before), hasMore: undefined as boolean | undefined, nextBefore: undefined as string | null | undefined }
+          : await sdk.conversations.listMessages(conversationId, { limit: PAGE_SIZE, order: "desc", ...(before ? { before } : {}) }) as unknown as { messages: WireMessage[]; hasMore?: boolean; nextBefore?: string | null };
+        const messages = result.messages.slice(0, MAX_RECORDS - records);
+        records += messages.length;
+        const projected = projectHistory(messages as unknown as Parameters<typeof projectHistory>[0]);
+        const history = markControllerRows(projected, followupScope(agentId, conversationId));
+        latest = [...history].reverse().find((row) => (row.kind === "user" || row.kind === "assistant") && row.source !== "controller" && row.text.trim());
+        if (latest) break;
+        const oldest = result.nextBefore ?? messages.at(-1)?.id;
+        const more = result.hasMore ?? messages.length === PAGE_SIZE;
+        if (!more || typeof oldest !== "string" || !oldest || oldest === before) break;
+        before = oldest;
+      }
       if (!latest || (latest.kind !== "user" && latest.kind !== "assistant")) return null;
       const oneLine = latest.text.replace(/\s+/g, " ").trim();
       return {
@@ -1433,6 +1480,9 @@ export async function loadHistory(conversationId: string, limit: number, options
   // this answer every few seconds, so leaving them out took Stop and the
   // approval card away while the work was still waiting on an answer.
   const command = commandRuns.get(conversationId);
+  // A built-in command registers its handle only once it has been sent, and
+  // some never do: the whole of it counts as running, from admission on.
+  const commandRunning = Boolean(command) || (commandsRunning.get(conversationId) ?? 0) > 0;
   const watched = destinationWatch(conversationId);
   const watchedRunning = Boolean(watched?.running);
   return {
@@ -1440,8 +1490,9 @@ export async function loadHistory(conversationId: string, limit: number, options
     nextBefore: hasMore ? oldest : null,
     messageKeys,
     hasMore,
-
-    running: Boolean(turn) || destinationTurns.has(conversationId) || preparingTurns.has(conversationId) || Boolean(command) || watchedRunning,
+    // Hearthside: a message held while the chat is busy elsewhere is still this window's reply in
+    // progress: Stop stays, and new messages queue.
+    running: Boolean(turn) || destinationTurns.has(conversationId) || preparingTurns.has(conversationId) || commandRunning || watchedRunning,
     activity: turn?.activity ?? destinationTurns.get(conversationId)?.activity ?? preparingActivity.get(conversationId) ?? (preparingTurns.has(conversationId) ? "Starting" : null)
       ?? (watchedRunning ? watched?.activity ?? null : null),
     approvals: turn ? [...turn.approvals.values()].map((pending) => pending.request)
@@ -1692,7 +1743,20 @@ export async function runChatCommand(conversationId: string, commandId: string, 
 }
 
 /** Built-ins and mods share admission, approvals, and uncertain-outcome fencing. */
+/** How many commands (built-in or a mod's) are under way in each chat, from admission to their answer. */
+const commandsRunning = new Map<string, number>();
+
 async function runScopedCommand(conversationId: string, commandId: string, args: string, mod: boolean): Promise<CommandRunResult> {
+  commandsRunning.set(conversationId, (commandsRunning.get(conversationId) ?? 0) + 1);
+  try {
+    return await runScopedCommandNow(conversationId, commandId, args, mod);
+  } finally {
+    const left = (commandsRunning.get(conversationId) ?? 1) - 1;
+    if (left > 0) commandsRunning.set(conversationId, left); else commandsRunning.delete(conversationId);
+  }
+}
+
+async function runScopedCommandNow(conversationId: string, commandId: string, args: string, mod: boolean): Promise<CommandRunResult> {
   const initialEpoch = controlGeneration();
   const initialIdentity = runtimeIdentity();
   const cloudRecompile = !mod && commandId === "recompile" && getConnectionConfig().backend === "cloud" && cloudLink
@@ -1997,10 +2061,21 @@ function finishTurn(turn: Turn, error?: string): void {
     closeSession(turn);
   }
   if (turns.get(turn.conversationId) === turn) turns.delete(turn.conversationId);
+  turnEndedAt.set(turn.conversationId, Date.now());
   publishOwnControls(turn.conversationId);
   if (!turn.executionClient) watchHelpers(turn.conversationId);
   const reply = [...turn.accumulator.rows()].reverse().find((row) => row.kind === "assistant" && row.text.trim());
   if (reply && reply.kind === "assistant") lastReplies.set(turn.conversationId, reply.text);
+  // On Letta Cloud the window gates the next queued message on this chat's
+  // execution state (a held delivery, a destination still to choose), and
+  // nothing told it that state again when a turn ended: it went on holding
+  // against whatever it last heard until something polled. Said here, BEFORE
+  // the turn is announced as finished, so that announcement is acted on with
+  // the state as it is now. Not during a disconnect (the link is already gone).
+  if (cloudLink) {
+    try { emit({ type: "conversation.execution", state: executionView(turn.conversationId) }); }
+    catch { /* A state that can't be read is not a reason for a turn not to end. */ }
+  }
   emit({
     type: "turn.finished",
     conversationId: turn.conversationId,
@@ -2066,6 +2141,8 @@ async function busyElsewhere(agentId: string, conversationId: string): Promise<b
   const client = new Letta({ apiKey: cloudLink.token(), baseURL: cloudLink.baseUrl, maxRetries: 0, timeout: 10_000 });
   const reply = (await client.get(`/v1/agents/${encodeURIComponent(agentId)}/runtime-status`, { query: { conversation_ids: conversationId } })) as { statuses?: Array<Record<string, unknown>> };
   const status = reply.statuses?.find(row => row.conversation_id === conversationId);
+  // Background commands left running are not a reply in progress (see onlyBackgroundWork).
+  if (onlyBackgroundWork(status)) return false;
   // Unattributed work is still work. Never age it into permission to execute.
   if (status && (status.state !== "IDLE" || (Array.isArray(status.active_run_ids) && status.active_run_ids.length > 0))) return true;
   return busyFromStatus(status);
@@ -2129,8 +2206,22 @@ function withOwnerRouting(state: ConversationExecutionState, currentOwner: strin
   // This also affects renderer admission hints; main-process send/move/access
   // checks stay independent. It is not an input_accepted acknowledgement.
   const acceptedDesktop = hasAcceptedDesktopTurn(state);
-  const requiresDestination = Boolean(cloudLink && !localOwner && !selectedOwner && !explicitFollow && !explicitMove && !state.pendingDelivery && !acceptedDesktop);
-  return { ...state, requiresDestination, followsOwner: destinationTurns.has(state.conversationId) || Boolean(state.pendingDelivery) || explicitFollow };
+  // Nothing runs it and nothing else was chosen: it runs here (see the send path).
+  const unownedHere = !uncertain && !owner && conversationTarget(state.conversationId).kind === "desktop";
+  // Held elsewhere and never placed by hand: it goes there (see the send path).
+  const unplacedFollow = !uncertain && !localOwner && !selectedOwner && !explicitMove && followsUnplaced(state, owner);
+  const requiresDestination = Boolean(cloudLink && !localOwner && !selectedOwner && !explicitFollow && !explicitMove && !unownedHere && !unplacedFollow && !state.pendingDelivery && !acceptedDesktop);
+  return { ...state, requiresDestination, followsOwner: destinationTurns.has(state.conversationId) || Boolean(state.pendingDelivery) || explicitFollow || unplacedFollow };
+}
+
+/**
+ * A chat nobody placed by hand, held right now by a listener somewhere else:
+ * its messages go to that listener. Shared by the send path and the window's
+ * hint so the two cannot disagree about whether a destination is needed.
+ */
+function followsUnplaced(state: ConversationExecutionState, owner: string | null | undefined): boolean {
+  return typeof owner === "string" && owner.startsWith("conn-") && state.selected.kind === "default"
+    && !state.pendingDelivery && state.status !== "blocked" && conversationTarget(state.conversationId).kind === "desktop";
 }
 
 function deliveryDiagnosticDetail(result: Awaited<ReturnType<typeof observeEnqueuedTurn>>): string | undefined {
@@ -2268,32 +2359,98 @@ async function readConversationExecution(conversationId: string): Promise<Conver
   }
 }
 
+/**
+ * Letta's answer about who is running a conversation could not be had, or was
+ * not one to act on, *for now*: the read failed or timed out, the snapshot was
+ * stale, or the status was part-way between two states (it often is in the
+ * moment after a turn ends). Nothing has been sent when this is thrown, and
+ * asking again shortly is the whole remedy, unlike a refusal that needs the
+ * person (another runtime owns the chat, no destination, another account).
+ */
+class AdmissionUnsettled extends Error {}
+
+/** A request the person's own action is needed for is not "try again shortly". */
+function statusReadNeedsThePerson(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
 async function admissionOwner(conversationId: string): Promise<string | null> {
   const link = cloudLink;
   const account = getSettings().connectionRevision;
   if (!link) throw new Error("Cloud ownership cannot be checked.");
   const scope = await executionScope(conversationId);
   const api = new Letta({ apiKey: link.token(), baseURL: link.baseUrl, maxRetries: 0, timeout: 10_000 });
-  const raw = await api.get(`/v1/agents/${encodeURIComponent(scope.agentId)}/runtime-status`, { query: { conversation_ids: scope.conversationId } }) as { agent_id?: unknown; snapshot_at?: unknown; statuses?: Array<Record<string, unknown>> };
-  if (cloudLink !== link || account !== getSettings().connectionRevision || raw?.agent_id !== scope.agentId || !Array.isArray(raw.statuses)) throw new Error("Cannot verify execution ownership; nothing was sent.");
+  let raw: { agent_id?: unknown; snapshot_at?: unknown; statuses?: Array<Record<string, unknown>> };
+  try {
+    raw = await api.get(`/v1/agents/${encodeURIComponent(scope.agentId)}/runtime-status`, { query: { conversation_ids: scope.conversationId } }) as typeof raw;
+  } catch (error) {
+    if (statusReadNeedsThePerson(error) || cloudLink !== link || account !== getSettings().connectionRevision) throw error;
+    throw new AdmissionUnsettled(describeError(error), { cause: error });
+  }
+  // Another account is not something waiting fixes.
+  if (cloudLink !== link || account !== getSettings().connectionRevision) throw new Error("Cannot verify execution ownership; nothing was sent.");
+  if (raw?.agent_id !== scope.agentId || !Array.isArray(raw.statuses)) throw new AdmissionUnsettled("Cannot verify execution ownership; nothing was sent.");
   const matches = raw.statuses.filter(status => status?.conversation_id === scope.conversationId);
   const status = matches[0];
   const timestamp = raw.snapshot_at ?? status?.last_activity_at;
   if (matches.length !== 1 || !status || status.has_conflicting_listeners ||
       (raw.snapshot_at !== undefined && (typeof raw.snapshot_at !== "number" || !Number.isFinite(raw.snapshot_at) || Math.abs(Date.now() - raw.snapshot_at) > 120_000))) {
-    throw new Error("Execution ownership is missing, conflicting or stale; nothing was sent.");
+    throw new AdmissionUnsettled("Execution ownership is missing, conflicting or stale; nothing was sent.");
   }
   const harness = status.active_harness;
-  if (harness == null && status.state === "IDLE" && Array.isArray(status.active_run_ids) && status.active_run_ids.length === 0) {
+  if (harness === null && ((status.state === "IDLE" && Array.isArray(status.active_run_ids) && status.active_run_ids.length === 0) || onlyBackgroundWork(status))) {
     // A fresh idle GET needs no recent activity: inactivity is the expected state.
+    // Nothing but background commands left running is nobody's turn either.
     // Desktop provenance or explicit consent, not this absence, grants routing.
     return null;
   }
-  if (typeof timestamp !== "number" || !Number.isFinite(timestamp) || timestamp > Date.now() + 5_000 || Date.now() - timestamp > 120_000) throw new Error("Execution ownership is stale; nothing was sent.");
+  if (typeof timestamp !== "number" || !Number.isFinite(timestamp) || timestamp > Date.now() + 5_000 || Date.now() - timestamp > 120_000) throw new AdmissionUnsettled("Execution ownership is stale; nothing was sent.");
   if (!harness || typeof harness !== "object" || typeof (harness as { connection_id?: unknown }).connection_id !== "string" || !(harness as { connection_id: string }).connection_id.trim()) {
-    throw new Error("Execution ownership has no verified listener identity; nothing was sent.");
+    throw new AdmissionUnsettled("Execution ownership has no verified listener identity; nothing was sent.");
   }
   return (harness as { connection_id: string }).connection_id;
+}
+
+/** The waits between tries of the ownership read on the way to a send. */
+const ADMISSION_RETRY_MS = [600, 1_500];
+/** How long after a turn of this app's ends its chat counts as just finished. */
+const JUST_FINISHED_MS = 20_000;
+/** When this app last finished a turn in each chat. */
+const turnEndedAt = new Map<string, number>();
+/** Past this, the person is told rather than kept waiting on a read that keeps failing slowly. */
+const ADMISSION_RETRY_BUDGET_MS = 8_000;
+
+/**
+ * `admissionOwner` for a message on its way out, with a short grace.
+ *
+ * The window sends a chat's next queued message within milliseconds of the
+ * turn before it ending, which is exactly when Letta's status for the chat is
+ * still settling: the read came back stale or part-way, the message was
+ * refused, and the person had to press Send again a few seconds later for the
+ * same message to go. Only the READ is tried again, and only before anything
+ * has been transmitted; a refusal that needs the person is never retried.
+ *
+ * Only for a chat this app has just finished a turn in. At any other time an
+ * unsettled answer is reported at once (as "retry later"), not waited on.
+ */
+async function admissionOwnerForSend(conversationId: string, signal: AbortSignal): Promise<string | null> {
+  const started = Date.now();
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await admissionOwner(conversationId);
+    } catch (error) {
+      const wait = ADMISSION_RETRY_MS[attempt];
+      const ended = turnEndedAt.get(conversationId);
+      const justFinished = ended !== undefined && Date.now() - ended < JUST_FINISHED_MS;
+      if (!(error instanceof AdmissionUnsettled) || !justFinished || wait === undefined || Date.now() - started + wait > ADMISSION_RETRY_BUDGET_MS) throw error;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => { signal.removeEventListener("abort", stop); resolve(); }, wait);
+        const stop = () => { clearTimeout(timer); reject(signal.reason instanceof Error ? signal.reason : new Error("This send was stopped.")); };
+        if (signal.aborted) stop(); else signal.addEventListener("abort", stop, { once: true });
+      });
+    }
+  }
 }
 
 // Requests are ordered at entry, not by the completion of their network reads.
@@ -2319,9 +2476,8 @@ export async function setConversationExecution(
      * say — has no way to hold this change to them, and its own earlier check
      * was made several awaited network reads ago.
      *
-     * Awaited last, so that nothing but synchronous fences stands between it
-     * and the change being written: in-memory facts cannot move while
-     * synchronous code runs, so what this proves is what gets committed.
+     * Recheck before the final cloud ownership read. The channel service and
+     * cloud do not share an atomic snapshot; send admission rechecks again.
      */
     assertStillValid?: () => Promise<void>;
   },
@@ -2359,13 +2515,17 @@ export async function setConversationExecution(
     // A harness Letta names but this build cannot read is not an absence. Only
     // `active_harness` being null at all is evidence of nobody, so a caller that
     // needs "unowned" is refused on any harness, readable or not.
-    if (options?.requireUnowned && (harness != null || selectedOwner !== null)) {
+    if (options?.requireUnowned && harness !== null) {
       throw new Error("This conversation has an active destination of its own. Nothing was changed or sent; check where it is running and choose again.");
     }
   }
   if (options?.requireUnowned && !cloudLink) throw new Error("Cannot verify this conversation is unowned without Letta Cloud; nothing was changed.");
-  // The last await before the change, deliberately: see `assertStillValid`.
   await options?.assertStillValid?.();
+  // Inventory can wait on a gateway startup. Do not commit the earlier idle
+  // observation if a listener attached during that wait.
+  if (options?.assertStillValid && options.requireUnowned && await admissionOwner(conversationId) !== null) {
+    throw new Error("This conversation has an active destination of its own. Nothing was changed or sent; check where it is running and choose again.");
+  }
   if (executionSelections.get(conversationId) !== request) throw new Error("This destination selection was superseded by a newer request.");
   if (getExecutionState(conversationId).pendingDelivery || heldTurn?.submissionUnknown || heldDestination?.acceptanceUnknown) throw new Error("Delivery is unresolved; its retained receipt cannot be cleared by selection.");
   if (cloudLink !== link || identity !== getSettings().connectionRevision || turns.get(conversationId) !== heldTurn || destinationTurns.get(conversationId) !== heldDestination || preparingTurns.has(conversationId)) throw new Error("This chat or connection changed while selecting its destination.");
@@ -2507,10 +2667,13 @@ async function waitWhileBusyElsewhere(conversation: ConversationSummary, signal:
     let busy: boolean;
     try {
       busy = await busyElsewhere(conversation.agentId, target);
-    } catch {
+    } catch (error) {
       if (executionTarget()) {
         preparingActivity.delete(conversation.id);
-        throw new Error("Couldn't check whether this chat is already running elsewhere. Nothing was sent to the selected computer; try again when Letta is reachable.");
+        const message = "Couldn't check whether this chat is already running elsewhere. Nothing was sent to the selected computer; try again when Letta is reachable.";
+        // A read that failed or timed out is expected to work shortly; one
+        // Letta refused outright (signed out, not allowed) is not.
+        throw statusReadNeedsThePerson(error) ? new Error(message) : new AdmissionUnsettled(message);
       }
       // Letta can't say: send as before rather than hold the message.
       preparingActivity.delete(conversation.id);
@@ -2624,9 +2787,9 @@ function freshlyRunning(
  * lets the chat run here while Discord answers from somewhere else.
  *
  * The service is asked about this chat's own bots only when it is already
- * running. Every read through the gateway starts the channel service if it is
- * down (`gatewayRequest` sets `wanted`), and deciding where a chat runs must
- * never switch a bot on; a service that is not running is a refusal anyway.
+ * running. Reads retain the existing gateway lifecycle: route inspection, or
+ * an account read racing a service exit, can start the service. A no-start
+ * inventory path is deferred; unavailable evidence still refuses admission.
  */
 async function appLocalRefusal(
   identity: { agentId: string; scopedConversationId: string },
@@ -2644,12 +2807,13 @@ async function appLocalRefusal(
     }
     const answering = service === "running" ? await answeringBots(bound, identity.agentId) : new Map<string, AnsweringBot>();
     try {
-      hosts = [...new Set(bound.map((route) => route.accountId))].map((accountId) => {
-        const owner = botOwner(accountId);
-        const reported = answering.get(accountId);
+      hosts = bound.map(({ channelId, accountId }) => {
+        const owner = botOwner(accountId, channelId);
+        const reported = answering.get(JSON.stringify([channelId, accountId]));
         return {
-          channelId: bound.find((route) => route.accountId === accountId)?.channelId ?? "",
+          channelId,
           accountId,
+          recorded: owner.recorded,
           agentId: owner.agentId,
           here: owner.here,
           transferPending: owner.transfer != null,
@@ -2686,9 +2850,12 @@ async function answeringBots(
   const channelIds = [...new Set(bound.map((route) => route.channelId))];
   const lists = await Promise.all(channelIds.map((channelId) =>
     inventoryChannelAccounts(channelId, agentId).then((accounts) => accounts, () => null)));
-  for (const accounts of lists) {
-    for (const account of accounts ?? []) {
-      answering.set(account.accountId, {
+  for (const [index, accounts] of lists.entries()) {
+    // A cross-protocol or duplicate account is ambiguous authorization evidence.
+    if (!accounts || accounts.some(account => account.channelId !== channelIds[index])
+      || new Set(accounts.map(account => account.accountId)).size !== accounts.length) continue;
+    for (const account of accounts) {
+      answering.set(JSON.stringify([channelIds[index], account.accountId]), {
         boundAgentId: account.boundAgentId,
         // Both, positively: an account the service has switched off answers
         // nothing, and one it has not enabled is not asked to.
@@ -2722,34 +2889,37 @@ function choseThisApp(state: ConversationExecutionState): boolean {
 }
 
 /**
- * Re-prove, from scratch, that this app may host this chat's channel-bound
- * turns; throw its reason if it may not.
- *
- * Needed twice over, because the facts it reads are not Letta's and nothing
- * else re-reads them. The picker's check happened before the click; between
- * then and now a bot can be claimed, reassigned, switched off, moved to another
- * companion, or have a new route bound to it, and the channel service can stop.
- * `requireUnowned` and `admissionOwner` would all still pass: they speak about
- * who *runs* the conversation, and nobody does.
- *
- * Not a `DestinationRequired`: that reason exists so the person's held message
- * can go by itself once the missing destination is chosen, and this destination
- * is not missing — it is recorded, and no longer safe. Releasing on it would
- * re-send into the same refusal in a loop. The choice is left exactly as the
- * person made it; only the send stops, with the reason and the step that
- * changes it.
+ * Whether Hearthside holds a bot record naming this companion. Records that
+ * can't be read are not an absence: then the strict path is kept.
  */
-async function assertAppLocalChannelHosting(conversationId: string): Promise<void> {
-  // The same condition the conversation listing uses before it reads routes at
-  // all. A route cannot exist before channels have been set up, and asking
-  // would start the channel service (`gatewayRequest` sets `wanted`) — so a
-  // chat in an app with no channels is left alone rather than proved about.
-  if (!channelsUsed()) return;
-  const identity = channelScope(conversationId);
-  if (!identity) throw new Error("Hearthside couldn't tell which companion this chat belongs to, so it won't take its turns here. Nothing was sent.");
-  const routes = await listChannelRoutes(identity.agentId).then((answer) => answer, () => null);
+function companionHasBotOnRecord(agentId: string): boolean {
+  try {
+    return hasBotOnRecord(agentId);
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * What the channel service says about a chat's routes, and whether this app
+ * may host its turns.
+ *
+ * Two things are never done on the way. The channel service is not started
+ * for someone who has never set up a channel: every read through the gateway
+ * starts it, and deciding where a chat runs (let alone sending an ordinary
+ * message) must not switch it on. And a service that can't be asked does not
+ * hold the chats of a companion Hearthside has no bot on record for: there is
+ * no bot of this app's that could be answering for it, so "couldn't check" was
+ * refusing ordinary messages, and every place in the picker, over nothing.
+ * A companion that does have a bot keeps the refusal: there an unread route
+ * list really cannot be told from "its channel is answered somewhere else".
+ */
+async function channelEvidence(identity: { agentId: string; scopedConversationId: string }, conversationId: string): Promise<{ routes: Awaited<ReturnType<typeof inspectChannelRoutes>> | null; refusal: string | null }> {
+  if (!channelsUsed()) return { routes: [], refusal: null };
+  let routes = await inspectChannelRoutes(identity.agentId).catch(() => null);
+  if (routes === null && !companionHasBotOnRecord(identity.agentId)) routes = [];
   const refusal = await appLocalRefusal(identity, conversationId, routes);
-  if (refusal) throw new Error(refusal);
+  return { routes, refusal };
 }
 
 function moveEnvironment(fresh?: FreshOwnership): MoveEnvironment {
@@ -2776,9 +2946,8 @@ function moveEnvironment(fresh?: FreshOwnership): MoveEnvironment {
       // for the app-local entry, whose own check is the only thing standing
       // between it and a chat whose channel is served elsewhere. So a failed
       // read is kept apart from an empty one rather than flattened into [].
-      const routes = identity
-        ? await listChannelRoutes(identity.agentId).then((answer) => answer, () => null)
-        : [];
+      const evidence = identity ? await channelEvidence(identity, conversationId) : null;
+      const routes = evidence?.routes ?? null;
       return {
         computers,
         listener: listener && getSettings().reachableComputer === true
@@ -2791,15 +2960,18 @@ function moveEnvironment(fresh?: FreshOwnership): MoveEnvironment {
         backendIsCloud: getConnectionConfig().backend === "cloud",
         conversationIsNew: identity === null,
         channelRefusal: identity
-          ? refusalFromRoutes(routes ?? [], identity.scopedConversationId, conversationId)
+          ? routes === null ? "Hearthside couldn't verify this chat's channel routes. Check again before moving it." : refusalFromRoutes(routes, identity.scopedConversationId, conversationId)
           : null,
         // Only a fresh authoritative read, and only a verified listener. The
         // stored observation can name a computer for a conversation that
         // finished moments ago, so offering to "continue where it's running" on
         // its word would be an offer to continue nothing. `undefined` — the read
         // did not come back — is not a live owner either.
-        ownerIsLive: fresh?.conversationId === conversationId && typeof fresh.owner === "string",
-        appLocalRefusal: identity ? await appLocalRefusal(identity, conversationId, routes) : "Send a message first; there's no conversation to run yet.",
+        ownerState: fresh?.conversationId !== conversationId || fresh.owner === undefined ? "unknown" as const
+          : fresh.owner === null ? "idle" as const : "live" as const,
+        // Bot records no longer decide whether this app may run a chat (3 Dec):
+        // a typed message is never refused over them, so neither is this row.
+        appLocalRefusal: identity ? null : "Send a message first; there's no conversation to run yet.",
         heldHere: turns.has(conversationId) || destinationTurns.has(conversationId) || preparingTurns.has(conversationId),
         // Consent, never an observation: the app-server is never *observed* as
         // an owner, so only a recorded, acknowledged choice can say this.
@@ -3601,14 +3773,11 @@ export async function moveConversation(conversationId: string, placeId: string):
     // unresolved delivery. An owner appearing after the picker was drawn stops
     // this rather than displacing it, and nothing is handed to Letta either way.
     //
-    // `assertStillValid` covers the other half, which Letta knows nothing
-    // about. The list above was drawn before the click and the ownership read
-    // takes a network round trip, so between the two a bot can be reassigned or
-    // switched off and a route can be added. Proving it again here is what
-    // stops a stale picture being committed as consent.
+    // Hearthside's bot records are not consulted here any more (3 Dec): they
+    // refused this choice over bookkeeping that had drifted, and left a chat
+    // with no way to be sent to.
     const execution = await setConversationExecution(conversationId, { kind: "desktop" }, {
       requireUnowned: true,
-      assertStillValid: () => assertAppLocalChannelHosting(conversationId),
     });
     return { kind: "destination", execution };
   }
@@ -3617,7 +3786,17 @@ export async function moveConversation(conversationId: string, placeId: string):
     // `setConversationExecution` re-reads idleness, fences a superseded
     // selection, an account change and an unresolved delivery, and refuses if an
     // owner has appeared in the meantime. Nothing is moved and nothing is sent.
-    const execution = await setConversationExecution(conversationId, placeTarget(place), { requireUnowned: true });
+    const execution = await setConversationExecution(conversationId, placeTarget(place), {
+      requireUnowned: true,
+      assertStillValid: async () => {
+        const identity = channelScope(conversationId);
+        if (!identity) throw new Error("Cannot verify this chat's channel routes.");
+        const evidence = await channelEvidence(identity, conversationId);
+        if (evidence.routes === null) throw new Error("Cannot verify this chat's channel routes.");
+        const refusal = refusalFromRoutes(evidence.routes, identity.scopedConversationId, conversationId);
+        if (refusal) throw new Error(refusal);
+      },
+    });
     return { kind: "destination", execution };
   }
   const state = await startMove(env, conversationId, placeId);
@@ -3891,7 +4070,17 @@ async function runTurn(turn: Turn, message: SendMessage, otid: string, origin: "
 }
 
 export async function sendMessage(input: SendMessageInput, origin: "human" | "controller" = "human"): Promise<ConversationSummary> {
-  return sendMessageAttempt(input, origin, () => {});
+  try {
+    return await sendMessageAttempt(input, origin, () => {});
+  } catch (error) {
+    // A send Hearthside made itself (a reminder told to a companion) has no
+    // window request waiting on its answer, so a refused one is ended here,
+    // with its reason: the chat was announced as started.
+    if (error instanceof NeverSent && input.conversationId) {
+      emit({ type: "turn.finished", conversationId: input.conversationId, error: error.message });
+    }
+    throw error;
+  }
 }
 
 /**
@@ -3924,6 +4113,22 @@ function supersededBy(turn: Turn): boolean {
 class NeverSent extends Error {}
 
 /**
+ * A send refused at the door because this app is still holding work for the
+ * chat. The input it was refused for went nowhere.
+ */
+class StillWorking extends Error {
+  constructor() { super("This chat is still working. Stop it or wait for it to finish."); }
+}
+
+/**
+ * The input each chat's held work was admitted for (its client message id).
+ * What tells "this chat is busy with something else" (the new input provably
+ * never left) from the same input arriving a second time while its own first
+ * send is still here, which must never be answered "not submitted".
+ */
+const admittedInputs = new Map<string, string>();
+
+/**
  * The SDK's own refusals from before it transmits a turn. Past these, a failed
  * `send` may or may not have reached the runtime.
  */
@@ -3938,6 +4143,7 @@ export async function sendMessageForIpc(input: SendMessageInput): Promise<SendMe
   const chatId = input.conversationId;
   const unresolvedAtEntry = Boolean(chatId && (getExecutionState(chatId).pendingDelivery
     || turns.has(chatId) || destinationTurns.has(chatId) || preparingTurns.has(chatId)));
+  const admittedOtidAtEntry = chatId ? admittedInputs.get(chatId) : undefined;
   let submissionPossible = false;
   try {
     return await sendMessageAttempt(input, "human", () => { submissionPossible = true; });
@@ -3945,11 +4151,25 @@ export async function sendMessageForIpc(input: SendMessageInput): Promise<SendMe
     if (error instanceof NeverSent && !(chatId && getExecutionState(chatId).pendingDelivery)) {
       return { kind: "not-submitted", clientMessageId: input.otid, conversationId: input.conversationId, error: error.message };
     }
+    // Refused at the door because the chat is busy with something else: this
+    // input went nowhere, whatever is unresolved about the work already here.
+    // (It used to be reported as "may have been delivered", which the window
+    // can never resend.) Not when the work here IS this input (the same
+    // message arriving a second time), and not across an account change.
+    if (error instanceof StillWorking && chatId && !submissionPossible && admittedOtidAtEntry !== input.otid
+        && getExecutionState(chatId).pendingDelivery?.clientMessageId !== input.otid
+        && account === getSettings().connectionRevision && cloudLink === link) {
+      return { kind: "not-submitted", clientMessageId: input.otid, conversationId: input.conversationId, error: error.message, reason: "retry-later" };
+    }
     if (submissionPossible || unresolvedAtEntry || account !== getSettings().connectionRevision || cloudLink !== link
       || (chatId && getExecutionState(chatId).pendingDelivery)) throw error;
     return {
       kind: "not-submitted", clientMessageId: input.otid, conversationId: input.conversationId, error: describeError(error),
-      ...(error instanceof DestinationRequired ? { reason: "destination-required" as const } : {}),
+      ...(error instanceof DestinationRequired ? { reason: "destination-required" as const }
+        // Letta's status for the chat was unreadable or unsettled, after the
+        // read had already been tried again: nothing was sent, and the same
+        // send is expected to go through shortly.
+        : error instanceof AdmissionUnsettled ? { reason: "retry-later" as const } : {}),
     };
   }
 }
@@ -3970,10 +4190,11 @@ async function sendMessageAttempt(input: SendMessageInput, origin: "human" | "co
   }
   let preparationKey = input.conversationId ?? `new:${randomUUID()}`;
   if (turns.has(preparationKey) || destinationTurns.has(preparationKey) || preparingTurns.has(preparationKey)) {
-    throw new Error("This chat is still working. Stop it or wait for it to finish.");
+    throw new StillWorking();
   }
   const preparation = new AbortController();
   preparingTurns.set(preparationKey, preparation);
+  if (input.conversationId) admittedInputs.set(preparationKey, input.otid);
   if (input.conversationId) publishOwnControls(preparationKey);
   try {
     // A companion still waiting for a model is given one before its message
@@ -3990,13 +4211,17 @@ async function sendMessageAttempt(input: SendMessageInput, origin: "human" | "co
       preparingTurns.delete(preparationKey);
       preparationKey = conversationId;
       if (turns.has(preparationKey) || destinationTurns.has(preparationKey) || preparingTurns.has(preparationKey)) {
-        throw new Error("This chat is still working. Stop it or wait for it to finish.");
+        throw new StillWorking();
       }
       preparingTurns.set(preparationKey, preparation);
+      admittedInputs.set(preparationKey, input.otid);
       publishOwnControls(preparationKey);
     }, origin, submittedAt, submissionPossible);
   } finally {
     if (preparingTurns.get(preparationKey) === preparation) preparingTurns.delete(preparationKey);
+    // Nothing of this input is held here any more (it was refused before it
+    // left, or stopped): it is not what a later "still working" is about.
+    if (!turns.has(preparationKey) && !destinationTurns.has(preparationKey) && admittedInputs.get(preparationKey) === input.otid) admittedInputs.delete(preparationKey);
     // Whatever came of it — a turn now running, or nothing — say which.
     if (!preparationKey.startsWith("new:")) publishOwnControls(preparationKey);
   }
@@ -4041,16 +4266,33 @@ async function sendToCurrentDestination(conversation: ConversationSummary, input
     if (error instanceof CloudConversationRefusedError) {
       // It plainly did not go, so there is nothing to hold or reconcile: put
       // the chat back as it was and hand the message back to be sent again.
+      //
+      // No turn.finished is announced from here. The window lets a chat's
+      // next queued message go the moment a turn finishes without an error,
+      // and this one's answer ("not submitted") is still on its way back to
+      // it: the queued message went out ahead of the one that was refused.
+      // The caller that asked for this send ends it instead (see sendMessage,
+      // and the result sendMessageForIpc returns).
       if (active()) {
         const state = getExecutionState(conversation.id);
+        let holdKept = false;
         if (sameDeliveryReceipt(state.pendingDelivery, pendingState.pendingDelivery)) {
           try {
             const released = completeExecutionDelivery(conversation.id);
             emit({ type: "conversation.execution", state: executionView(conversation.id, { ...released, followsOwner: true }) });
-          } catch { /* Saving failed: the hold stays, which is the safe side. */ throw new Error(describeError(error)); }
+          } catch { holdKept = true; /* Saving failed: the hold stays, which is the safe side. */ }
         }
+        // Whatever became of the hold, nothing is in flight here any more.
+        // Left in place (it used to be, when saving failed) the entry had no
+        // observer and nothing to end it: the chat read as sending, refused
+        // Stop and refused every new message until the next reconnect.
         destinationTurns.delete(conversation.id);
-        emit({ type: "turn.finished", conversationId: conversation.id });
+        if (holdKept) {
+          // Not handed back: its receipt is still held, so it is not a plain
+          // "not submitted". Ended with the reason, which never releases a queue.
+          emit({ type: "turn.finished", conversationId: conversation.id, error: describeError(error) });
+          throw new Error(describeError(error));
+        }
       }
       throw new NeverSent(describeError(error));
     }
@@ -4189,7 +4431,7 @@ async function prepareNewOrExisting(input: SendMessageInput, signal: AbortSignal
     assertRecoveryAdmission(conversation.agentId);
     conversations.set(conversation.id, conversation);
     reserve(conversation.id);
-    const owner = await admissionOwner(conversation.id);
+    const owner = await admissionOwnerForSend(conversation.id, signal);
     signal.throwIfAborted();
     const current = getExecutionState(conversation.id);
     if (cloudLink !== link || account !== getSettings().connectionRevision || current.revision !== intent.revision || current.pendingDelivery) throw new Error("Execution intent or account changed before delivery; nothing was sent.");
@@ -4205,7 +4447,7 @@ async function prepareNewOrExisting(input: SendMessageInput, signal: AbortSignal
   if (!text && attachments.length === 0) throw new Error("Message is empty.");
   const title = titleText(text, attachments);
   if (input.conversationId && turns.has(input.conversationId)) {
-    throw new Error("This chat is still working. Stop it or wait for it to finish.");
+    throw new StillWorking();
   }
 
   let conversation: ConversationSummary;
@@ -4239,10 +4481,8 @@ async function prepareNewOrExisting(input: SendMessageInput, signal: AbortSignal
   const execution = getExecutionState(conversation.id);
   if (execution.status === "blocked") throw new Error(execution.detail ?? "Execution ownership is uncertain. Nothing was sent.");
   let hasDestinationConsent = false;
-  /** This send is admitted by an explicit "run in this app" choice and nothing else. */
-  let appLocalConsent = false;
   if (cloudLink && input.conversationId) {
-    const owner = await admissionOwner(conversation.id);
+    const owner = await admissionOwnerForSend(conversation.id, signal);
     signal.throwIfAborted();
     const current = getExecutionState(conversation.id);
     const explicitMove = current.moveFrom !== undefined && current.moveFrom.connectionId === owner;
@@ -4256,7 +4496,28 @@ async function prepareNewOrExisting(input: SendMessageInput, signal: AbortSignal
       assertPreparationAccount();
       selectedOwner = Boolean(remote?.connectionId && remote.connectionId === owner);
     }
-    if (!localOwner && !selectedOwner && !explicitMove) {
+    // A chat that nothing is running, and that was never sent somewhere else, runs
+    // here: typing in this app is the choice. Hearthside only keeps "this app ran
+    // it" for chats it started or has already sent to under this sign-in, so
+    // every chat begun on Discord or Telegram, and every chat after signing in
+    // again, used to be refused here until a destination was picked (field
+    // report, 3 Dec). Letta itself refuses nothing in this state; a reply in
+    // progress anywhere is still waited for above and below.
+    const unownedHere = owner === null && !current.pendingDelivery && conversationTarget(conversation.id).kind === "desktop";
+    // A chat that lives somewhere else — another computer's listener or a Cloud
+    // sandbox holds it — and that nobody has placed by hand goes there, which is
+    // what "Continue where it's running" does when picked. The person's main
+    // place for a companion is wherever it already runs; choosing is only for
+    // overriding that (decided 3 Dec). Nothing is recorded as a choice, so the
+    // next message is decided afresh: if that place lets go, it runs here.
+    // Only a listener's own lease id is followed. Any other owner id cannot be
+    // told from this app's own runtime, and is left to the rule below.
+    if (!localOwner && !selectedOwner && !explicitMove && !unownedHere && followsUnplaced(current, owner)) {
+      const content = messageContent(text, attachments);
+      // The place that runs it owns its model; a per-message override has nowhere to go.
+      return await sendToCurrentDestination(conversation, { ...input, model: undefined, reasoningEffort: undefined }, content, signal, submissionPossible);
+    }
+    if (!localOwner && !selectedOwner && !explicitMove && !unownedHere) {
       throw new DestinationRequired("Choose this conversation's next destination explicitly before sending. Ownership is not consent to change destination; nothing was enqueued or started.");
     }
     // An explicit "run in this app" is admitted above by nobody owning the
@@ -4266,8 +4527,10 @@ async function prepareNewOrExisting(input: SendMessageInput, signal: AbortSignal
     // companion looks like: Letta has nothing to say about that either way. So
     // for that one choice the channel facts are re-proved here, before anything
     // is prepared, and again below immediately before the turn starts.
-    appLocalConsent = choseThisApp(current);
-    if (appLocalConsent) await assertAppLocalChannelHosting(conversation.id);
+    // Hearthside's bot records are not consulted for a typed message. They said
+    // nothing about whether the message could be lost or answered twice — a
+    // Discord or Telegram reply and a typed one queue in the same runtime — and a
+    // record that had drifted locked people out of their own chat.
     hasDestinationConsent = true;
   }
   const destination = conversationTarget(conversation.id);
@@ -4288,7 +4551,7 @@ async function prepareNewOrExisting(input: SendMessageInput, signal: AbortSignal
   const localTools = !remote;
   if (cloudLink) {
     const account = getSettings().connectionRevision;
-    const owner = await admissionOwner(conversation.id);
+    const owner = await admissionOwnerForSend(conversation.id, signal);
     signal.throwIfAborted();
     const current = getExecutionState(conversation.id);
     const ownSource = remote ? remote.connectionId : current.desktopConnectionId;
@@ -4301,7 +4564,7 @@ async function prepareNewOrExisting(input: SendMessageInput, signal: AbortSignal
     validateAdmissionOwner = async (initializedSource) => {
       signal.throwIfAborted();
       if (account !== getSettings().connectionRevision) throw new Error("Account changed before execution admission.");
-      const latestOwner = await admissionOwner(conversation.id);
+      const latestOwner = await admissionOwnerForSend(conversation.id, signal);
       signal.throwIfAborted();
       if (account !== getSettings().connectionRevision ||
           (latestOwner && latestOwner !== (ownSource ?? initializedSource) && !(explicitMove && latestOwner === owner))) {
@@ -4347,7 +4610,6 @@ async function prepareNewOrExisting(input: SendMessageInput, signal: AbortSignal
   // time. Deliberately not inside `validateAdmissionOwner`, which is also
   // re-run mid-turn through `validateExecutionSource`: this must never abort a
   // turn that has already been submitted, only stop one that has not.
-  if (appLocalConsent) await assertAppLocalChannelHosting(conversation.id);
   assertPreparationAccount();
   // Hearthside: follow-up tools only when intentions are on; storage trouble never
   // blocks a message. Built here, before the turn, because the automatic note
@@ -4552,7 +4814,11 @@ export function assertNoReplyRunning(change: string): void {
   // may never end: counting it would lock these switches for good, the
   // detailed log among them, which is the diagnostic for exactly that state.
   const writing = [...turns.values()].some((turn) => !turn.handoffBlocked);
-  if (writing || preparingTurns.size > 0) {
+  // A message being answered at the chat's current destination is watched
+  // from here, and the restart ends the watching with the reply half shown.
+  // One whose acceptance was never confirmed is held, not being written.
+  const elsewhere = [...destinationTurns.values()].some((entry) => !entry.acceptanceUnknown);
+  if (writing || elsewhere || preparingTurns.size > 0) {
     throw new Error(`A reply is still being written, and ${change} restarts the runtime it is running in. Wait for it to finish, or stop it, then try again.`);
   }
 }

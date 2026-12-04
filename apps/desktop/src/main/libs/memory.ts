@@ -1,6 +1,120 @@
 // Derived from OSS-UI (https://github.com/letta-ai/letta-oss-ui, Apache-2.0, commit c01d155), modified by Hearthside.
-import type { MemoryCommit, MemoryFile, MemoryOverview } from "@hearthside/ipc-contract";
-import { request, requestChunks } from "./control.js";
+import type { MemoryCommit, MemoryFile, MemoryOverview, MemoryLocalStatus, MemoryStatusCheck, MemoryReviewInventory, MemoryReviewProposal, MemoryReviewOutcome } from "@hearthside/ipc-contract";
+import { request, requestChunks, requestChunksOn, controlGeneration, withControlClient, requestAllowingFailureOn } from "./control.js";
+
+// Coalesce inspection for one runtime/account/agent. No stale result is allowed
+// to cross a control target change, including a change during socket opening.
+/** The local overview is read and verified once per request; generous for a slow disk. */
+const LOCAL_OVERVIEW_TIMEOUT_MS = 60_000;
+const localChecks = new Map<string, Promise<MemoryStatusCheck>>();
+export function checkMemoryStatus(agentId: string): Promise<MemoryStatusCheck> {
+  const generation = controlGeneration();
+  const key = `${generation}:${agentId}`;
+  const existing = localChecks.get(key);
+  if (existing) return existing;
+  const pending = withControlClient(async lease => {
+    if (lease.generation !== generation || controlGeneration() !== generation) throw new Error("Memory connection changed. Check again.");
+    const inspect = async (): Promise<MemoryLocalStatus> => {
+      const reply = await requestAllowingFailureOn<{
+        type: string; success?: boolean; done?: boolean; local_inspection?: boolean; local_status?: string;
+      }>(lease, "hearthside_memory_status", { agent_id: agentId }, 15_000);
+      if (controlGeneration() !== generation) throw new Error("Memory connection changed. Check again.");
+      if (!reply.success || !reply.done || reply.local_inspection !== true ||
+          !["clean", "dirty", "conflict", "busy", "review_blocked"].includes(reply.local_status ?? "")) {
+        throw new Error("Safe local memory status is unavailable. Try checking again.");
+      }
+      return reply.local_status as MemoryLocalStatus;
+    };
+    let status = await inspect();
+    if (status === "busy" || status === "review_blocked") {
+      // An interrupted reviewed save or an abandoned lock is not permanent: the
+      // runtime re-derives the outcome from the repository (Git metadata only,
+      // never a working file) and the status is read again. A live writer, or
+      // anything it cannot prove, stays blocked exactly as before.
+      await requestAllowingFailureOn<{ type: string; success?: boolean }>(lease, "hearthside_memory_review_recover", { agent_id: agentId }, 60_000).catch(() => undefined);
+      if (controlGeneration() !== generation) throw new Error("Memory connection changed. Check again.");
+      status = await inspect();
+    }
+    if (status !== "clean") return { status };
+    // Keep the original socket/account through the clean hint -> local read
+    // transition. Renderer settings events may arrive later than target changes.
+    const chunks = await requestChunksOn<ListMemoryReply>(lease, "hearthside_memory_local_overview", { agent_id: agentId, include_references: true }, LOCAL_OVERVIEW_TIMEOUT_MS);
+    if (!chunks.length || chunks.some(chunk => chunk.local_overview !== true)) throw new Error("Verified local overview unavailable");
+    if (controlGeneration() !== generation) throw new Error("Memory connection changed. Check again.");
+    return { status, overview: memoryOverview(chunks) };
+  }).catch(() => { throw new Error("Safe local memory status is unavailable. Try checking again."); })
+    .finally(() => { if (localChecks.get(key) === pending) localChecks.delete(key); });
+  localChecks.set(key, pending);
+  return pending;
+}
+
+/** The runtime answered, or nothing was sent: the save definitely did not happen. */
+class MemoryReviewRefusal extends Error {}
+const refusalReason = (error: Error) => error.message.replace("[Memory review] ", "");
+
+const reviewTickets = new Map<string, { agentId: string; generation: number; expires: number; submitted?: boolean; pending?: Promise<MemoryReviewOutcome> }>();
+function keepReviewToken(token: string, agentId: string, generation: number): void {
+  for (const [key, value] of reviewTickets) if (value.expires < Date.now() && !value.pending) reviewTickets.delete(key);
+  if (reviewTickets.size >= 64) throw new Error("Too many outstanding reviews. Let previous reviews expire before starting another.");
+  reviewTickets.set(token, { agentId, generation, expires: Date.now() + 5 * 60_000 });
+}
+async function reviewRequest<T>(agentId: string, action: string, token?: string, paths?: string[]): Promise<T> {
+  const generation = controlGeneration();
+  const ticket = token ? reviewTickets.get(token) : undefined;
+  if (token && action !== "outcome" && (!ticket || ticket.agentId !== agentId || ticket.generation !== generation || ticket.expires < Date.now())) throw new MemoryReviewRefusal("The memory account or review changed. Start a new review; do not repeat an uncertain save.");
+  return withControlClient(async lease => {
+    if (lease.generation !== generation || controlGeneration() !== generation) throw new MemoryReviewRefusal("The memory connection changed. Nothing further was sent.");
+    const reply = await requestAllowingFailureOn<{ type: string; success?: boolean; review_protocol?: number; error?: string; result?: T }>(lease,
+      `hearthside_memory_review_${action}`, { agent_id: agentId, ...(token ? { token } : {}), ...(paths ? { paths } : {}) }, 120_000);
+    if (controlGeneration() !== generation) throw new Error("The memory account changed. Recheck the save outcome before doing anything else.");
+    if (reply.review_protocol !== 1) throw new MemoryReviewRefusal("This runtime does not support safe human-reviewed saves.");
+    // An explicit refusal is an answer: the runtime only refuses before it starts
+    // a save. Once started, it always replies with the outcome it derived.
+    if (reply.success === false) throw new MemoryReviewRefusal(`[Memory review] ${reply.error ?? "The reviewed memory operation could not be verified."}`);
+    if (!reply.result) throw new Error("[Memory review] The reviewed memory operation could not be verified.");
+    if (action === "apply") {
+      const result = reply.result as unknown as MemoryReviewOutcome;
+      if (result.state === "local_saved" && result.clean) {
+        try {
+          const chunks = await requestChunksOn<ListMemoryReply>(lease, "hearthside_memory_local_overview", { agent_id: agentId, include_references: true }, LOCAL_OVERVIEW_TIMEOUT_MS);
+          if (!chunks.length || chunks.some(chunk => chunk.local_overview !== true)) throw new Error("Verified local overview unavailable");
+          if (controlGeneration() !== generation) throw new Error("Memory connection changed");
+          result.overview = memoryOverview(chunks);
+        } catch { result.message += " Fresh overview could not be verified; memory remains read-only. Recheck the outcome."; }
+      }
+    }
+    return reply.result;
+  });
+}
+export async function inspectMemoryChanges(agentId: string): Promise<MemoryReviewInventory> {
+  const generation = controlGeneration();
+  const result = await reviewRequest<MemoryReviewInventory>(agentId, "inventory");
+  if (controlGeneration() !== generation) throw new Error("The memory account changed. Start again.");
+  keepReviewToken(result.token, agentId, generation); return result;
+}
+export async function previewMemorySave(agentId: string, token: string, paths: string[]): Promise<MemoryReviewProposal> {
+  const generation = controlGeneration();
+  const result = await reviewRequest<MemoryReviewProposal>(agentId, "propose", token, paths);
+  if (controlGeneration() !== generation) throw new Error("The memory account changed. Start again.");
+  keepReviewToken(result.token, agentId, generation); return result;
+}
+export function applyMemorySave(agentId: string, token: string): Promise<MemoryReviewOutcome> {
+  const ticket = reviewTickets.get(token);
+  if (!ticket || ticket.agentId !== agentId || ticket.generation !== controlGeneration() || ticket.expires < Date.now()) return Promise.reject(new Error("[Memory review] The memory account or review changed. No new apply was sent. Check the earlier save outcome and Git history before taking further action."));
+  if (ticket.pending) return ticket.pending;
+  if (ticket.submitted) return memorySaveOutcome(agentId, token);
+  ticket.submitted = true;
+  // "Uncertain" is only for a save that may have happened: sent, with no answer.
+  // A refusal (companion working, expired review, nothing sent) is not saved.
+  ticket.pending = reviewRequest<MemoryReviewOutcome>(agentId, "apply", token).catch((error: unknown) => error instanceof MemoryReviewRefusal
+    ? { token, state: "not_saved" as const, sync: "not_attempted" as const, message: refusalReason(error) }
+    : { token, state: "uncertain" as const, sync: "not_attempted" as const,
+      message: "The save outcome could not be received. Do not apply again. Check the retained outcome and Git history." }).finally(() => { ticket.pending = undefined; });
+  return ticket.pending;
+}
+export function memorySaveOutcome(agentId: string, token: string): Promise<MemoryReviewOutcome> {
+  return reviewRequest<MemoryReviewOutcome>(agentId, "outcome", token);
+}
 
 // Wire shapes from the app server protocol (protocol_v2 in @letta-ai/letta-code),
 // declared here because the package's type export for them does not resolve
@@ -9,6 +123,8 @@ type ListMemoryReply = {
   type: string;
   done: boolean;
   memfs_enabled?: boolean;
+  sync_paused?: true;
+  local_overview?: true;
   entries: Array<{
     relative_path: string;
     is_system: boolean;
@@ -40,6 +156,10 @@ export async function listMemory(agentId: string): Promise<MemoryOverview> {
     // Hearthside: the runtime resolves [[path]] links for the memory web.
     include_references: true,
   });
+  return memoryOverview(chunks);
+}
+
+function memoryOverview(chunks: ListMemoryReply[]): MemoryOverview {
   const entries = chunks.flatMap((chunk) => chunk.entries).map((entry) => ({
     ...entry,
     relative_path: entry.relative_path.replace(/\\/g, "/"),
@@ -65,7 +185,12 @@ export async function listMemory(agentId: string): Promise<MemoryOverview> {
       references: entry.references ?? [],
     }))
     .sort((a, b) => a.path.localeCompare(b.path));
-  return { enabled: chunks[0]?.memfs_enabled !== false, files };
+  return {
+    enabled: chunks[0]?.memfs_enabled !== false,
+    files,
+    ...(chunks.some(chunk => chunk.local_overview === true) ? { localSnapshot: true as const } : {}),
+    ...(chunks.some((chunk) => chunk.sync_paused === true) ? { syncPaused: true as const } : {}),
+  };
 }
 
 /**

@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, delimiter, dirname, join } from "node:path";
 import { app } from "electron";
 
@@ -73,6 +73,68 @@ export function binOf(packageDir: string, name: string): string | null {
 
 const installing = new Map<string, Promise<string>>();
 
+/** An install under way: its process, where it writes, and whether Hearthside stopped it. */
+type RunningInstall = { child: ChildProcess; folder: string; stopped: boolean; exited: Promise<void> };
+const running = new Set<RunningInstall>();
+/** How long a stopped install is given to exit before Hearthside goes on without it. */
+const STOP_WAIT_MS = 3_000;
+
+/** End the install and whatever it started. On Windows kill() reaches only the first process. */
+function endInstall(child: ChildProcess): void {
+  const direct = () => {
+    try {
+      if (child.exitCode === null) child.kill();
+    } catch {
+      // Already gone.
+    }
+  };
+  if (process.platform !== "win32" || !child.pid) return direct();
+  try {
+    const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    killer.once("error", direct);
+    killer.once("exit", (code) => {
+      if (code !== 0) direct();
+    });
+    killer.unref();
+  } catch {
+    direct();
+  }
+}
+
+/**
+ * Stop every package install that is running, for quitting. An install can
+ * take minutes and runs as a Hearthside process, so waiting for it blocked
+ * quitting, and leaving it running kept the app's own program in use while an
+ * update tried to replace it. What it had written so far is removed: the next
+ * start of that connector installs it afresh rather than run half a package.
+ */
+export async function cancelNpxInstalls(): Promise<void> {
+  await Promise.all(
+    [...running].map(async (install) => {
+      install.stopped = true;
+      endInstall(install.child);
+      let timer: NodeJS.Timeout | undefined;
+      const exited = await Promise.race([
+        install.exited.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), STOP_WAIT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!exited) {
+        console.warn(`[connectors] a package install didn't stop within ${STOP_WAIT_MS / 1000} seconds; carrying on without waiting for it`);
+        return;
+      }
+      try {
+        rmSync(install.folder, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch (error) {
+        console.warn(`[connectors] couldn't remove a stopped package install: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }),
+  );
+}
+
 /** Install the package once (hidden) and return its entry point. */
 async function ensureInstalled(spec: string, name: string): Promise<string> {
   const folder = folderFor(spec);
@@ -91,6 +153,13 @@ async function ensureInstalled(spec: string, name: string): Promise<string> {
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      let leave!: () => void;
+      const install: RunningInstall = { child, folder, stopped: false, exited: new Promise<void>((done) => (leave = done)) };
+      running.add(install);
+      const ended = () => {
+        running.delete(install);
+        leave();
+      };
       let output = "";
       child.stdout?.on("data", (chunk: Buffer) => (output = (output + chunk.toString()).slice(-4_000)));
       child.stderr?.on("data", (chunk: Buffer) => (output = (output + chunk.toString()).slice(-4_000)));
@@ -100,11 +169,14 @@ async function ensureInstalled(spec: string, name: string): Promise<string> {
       }, 5 * 60_000);
       child.once("error", (error) => {
         clearTimeout(timer);
+        ended();
         reject(error);
       });
       child.once("exit", (code) => {
         clearTimeout(timer);
-        if (code === 0) resolve();
+        ended();
+        if (install.stopped) reject(new Error("Hearthside is closing."));
+        else if (code === 0) resolve();
         else reject(new Error(`Couldn't install ${name}: ${output.trim().split("\n").slice(-2).join(" ").slice(0, 300)}`));
       });
     });

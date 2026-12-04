@@ -10,7 +10,15 @@ import { transformLocalHiddenForkDisposal } from './local-hidden-fork-disposal.m
 import { transformRecallReliability } from './recall-reliability.mjs';
 import { transformLocalTurnCancel } from './local-turn-cancel.mjs';
 import { transformLocalContextInherit } from './local-context-inherit.mjs';
+import { transformMemoryReadWhileSyncPaused } from './memory-read-while-sync-paused.mjs';
+import { transformMemoryDirtyReminder } from './memory-dirty-reminder.mjs';
+import { transformMemoryReviewedSave } from './memory-reviewed-save.mjs';
 import { transformChannelDeliveryLiveness, deliveryPrelude } from './channel-delivery-liveness.mjs';
+import { transformMcpStartupClose, MCP_CLIENT_PATH, MCP_CLIENT_UPSTREAM_SHA256 } from './mcp-startup-close.mjs';
+import { transformDiscordStickers } from './discord-stickers.mjs';
+import { transformInstallGuard } from './install-guard.mjs';
+import { transformDiscordPlaces } from './discord-places.mjs';
+export { MCP_CLIENT_PATH } from './mcp-startup-close.mjs';
 export const UPSTREAM_SHA256 = 'd32706d8852136c8a8a30ae4b587845417fbd1bfccc2b96d73675d1f25b09acc';
 export const VERSION = '0.34.36';
 export const MOD_TYPES_PATH = 'dist/types/mods/types.d.ts';
@@ -282,7 +290,7 @@ function hhCanonicalAccount(account) {
 }
 `;
   const firstLine = text.startsWith('#!') ? text.indexOf('\n') + 1 : 0;
-  return transformLocalContextInherit(transformLocalTurnCancel(transformChannelDeliveryLiveness(transformRecallReliability(transformLocalHiddenForkDisposal(transformHiddenForkDisposal(instrumentRecovery(text.slice(0, firstLine) + prelude + deliveryPrelude + recoveryPrelude + text.slice(firstLine))))))));
+  return transformDiscordPlaces(transformInstallGuard(transformDiscordStickers(transformMemoryReviewedSave(transformMemoryDirtyReminder(transformMemoryReadWhileSyncPaused(transformLocalContextInherit(transformLocalTurnCancel(transformChannelDeliveryLiveness(transformRecallReliability(transformLocalHiddenForkDisposal(transformHiddenForkDisposal(instrumentRecovery(text.slice(0, firstLine) + prelude + deliveryPrelude + recoveryPrelude + text.slice(firstLine))))))))))))));
 }
 export function normalizePolicySource(text) {
   return text.replace(/\r\n/g, '\n');
@@ -292,6 +300,7 @@ export function prepareRuntime() {
   const upstream = require.resolve('@letta-ai/letta-code');
   const version = JSON.parse(readFileSync(join(dirname(upstream), 'package.json'), 'utf8')).version;
   const transformed = transformRuntime(readFileSync(upstream), version);
+  const mcpClient = transformMcpStartupClose(readFileSync(join(dirname(upstream), MCP_CLIENT_PATH)), version);
   mkdirSync(outputDir, { recursive: true });
   writeFileSync(join(outputDir, 'letta.js'), transformed);
   const policySource = normalizePolicySource(readFileSync(join(here, 'runtime-policy.mjs'), 'utf8'));
@@ -300,6 +309,7 @@ export function prepareRuntime() {
   for (const asset of ['assets', 'dist', 'scripts', 'skills', 'vendor', 'image-resize-worker.js', 'cursor-worker.js']) {
     if (existsSync(join(dirname(upstream), asset))) cpSync(join(dirname(upstream), asset), join(outputDir, asset), { recursive: true });
   }
+  writeFileSync(join(outputDir, MCP_CLIENT_PATH), mcpClient);
   // Keep the shipped scoped API declarations in step with the source-owned capability.
   writeFileSync(join(outputDir, MOD_TYPES_PATH), transformHiddenForkDisposalTypes(readFileSync(join(dirname(upstream), MOD_TYPES_PATH), 'utf8')));
   // Unpackaged (dev, e2e, replay), the copy runs from build/, where Node can't see the
@@ -310,6 +320,8 @@ export function prepareRuntime() {
   if (existsSync(nested) && !existsSync(link)) symlinkSync(nested, link, process.platform === 'win32' ? 'junction' : 'dir');
   writeFileSync(join(outputDir, 'manifest.json'), JSON.stringify({ version, upstreamSha256: UPSTREAM_SHA256,
     artifactSha256: createHash('sha256').update(transformed).digest('hex'),
+    mcpClientUpstreamSha256: MCP_CLIENT_UPSTREAM_SHA256,
+    mcpClientSha256: createHash('sha256').update(mcpClient).digest('hex'),
     policySha256: createHash('sha256').update(policySource).digest('hex') }));
   return outputDir;
 }

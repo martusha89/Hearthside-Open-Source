@@ -1,5 +1,6 @@
 import type { ConversationExecutionState, ConversationExecutionTarget } from "@hearthside/ipc-contract";
 import { getSettings, loadConversationExecution, saveConversationExecution } from "./settings";
+import { onlyBackgroundWork } from "./busy-elsewhere";
 
 let scope: string | undefined;
 let states = new Map<string, ConversationExecutionState>();
@@ -136,6 +137,8 @@ export function observeExecution(chatId: string, raw: unknown, normalizedConvers
   }
   if (status.has_conflicting_listeners) return unknown("Conflicting listeners.");
   if (status.state === "IDLE" && Array.isArray(status.active_run_ids) && status.active_run_ids.length === 0 && status.active_harness == null) return unknown("Conversation is idle; no active harness.");
+  // Only background commands left running: nobody is replying, so the chat is as free as an idle one.
+  if (onlyBackgroundWork(status)) return unknown("Conversation is idle; no active harness.");
   const lastActivity = status.last_activity_at;
   if (typeof lastActivity !== "number" || !Number.isFinite(lastActivity) || lastActivity < 0 || lastActivity > Date.now() + 5_000 || Date.now() - lastActivity > 120_000) {
     return unknown("Runtime ownership evidence is stale or has no valid activity timestamp.");

@@ -347,8 +347,16 @@ export type CalendarOccurrence = {
 export type PresenceCalendarSummary = {
   /** Whether this companion is currently allowed to use Hearthside's calendar tools. */
   shared: boolean;
-  /** The next occurrence in the requested bounded window; never returned without access. */
+  /** The occurrence happening now, otherwise the next one; never returned without access. */
   occurrence: CalendarOccurrence | null;
+};
+
+/** Privacy-filtered channel facts for one companion's Presence view. */
+export type PresenceChannelSummary = {
+  revision: number;
+  configured: number;
+  running: number;
+  problems: number;
 };
 /** An imported calendar (iCal link). The link itself never leaves the main process. */
 export type CalendarSubscription = {
@@ -709,8 +717,19 @@ export type MemoryFile = {
 export type MemoryOverview = {
   /** False for agents that do not use file-based memory. */
   enabled: boolean;
+  /** The local copy is readable, but cannot be changed until sync resumes. */
+  syncPaused?: true;
+  /** Verified local snapshot; this read did not verify remote synchronization. */
+  localSnapshot?: true;
   files: MemoryFile[];
 };
+
+/** Local Git inspection only: never initializes, pulls or runs a model. */
+export type MemoryLocalStatus = "clean" | "dirty" | "conflict" | "busy" | "review_blocked";
+export type MemoryStatusCheck = { status: MemoryLocalStatus; overview?: MemoryOverview };
+export type MemoryReviewInventory = { token: string; changes: Array<{ path: string; status: string; blocker?: string }> };
+export type MemoryReviewProposal = { token: string; files: Array<{ path: string; before: string | null; staged: string | null; after: string | null; bytes: number; sha256: string | null }> };
+export type MemoryReviewOutcome = { token: string; state: "not_saved" | "local_saved" | "uncertain"; message: string; candidateSha?: string; commitSha?: string; clean?: boolean; sync: "not_attempted" | "local_only" | "pending"; overview?: MemoryOverview };
 
 export type MemoryCommit = {
   sha: string;
@@ -976,6 +995,16 @@ export type ScheduleInput = {
 };
 export type ScheduleRun = { at: number; status: string; error: string | null; summary: string | null };
 
+/** A schedule stored and fired by Letta Cloud rather than this app's runtime. */
+export type CloudSchedule = Schedule & {
+  /** Cloud sandbox, or the stable device id Cloud will deliver the run to. */
+  executionTarget: string;
+  targetDeviceId: string | null;
+  /** The next server-side fire time reported by Letta Cloud. */
+  nextRunAt: string | null;
+  createdAt: string | null;
+};
+
 /** Hearthside: skills. */
 export type SkillSource = { owner: string; repo: string; ref: string; path: string };
 export type SkillTarget = "agent" | "computer";
@@ -1226,8 +1255,14 @@ export type SendMessageNotSubmitted = {
    * anywhere, and the only thing missing was a verified destination. It is set
    * by the send boundary itself, never read out of the error text, so resuming
    * on it cannot be triggered by a message that merely reads like this case.
+   *
+   * `retry-later` means the message was never submitted anywhere and nothing
+   * about it needs the person: the chat was still busy with other work here, or
+   * Letta's status for it could not be read or had not settled (the main
+   * process had already tried that read again). The same input, with the same
+   * client message id, is expected to go through if sent again shortly.
    */
-  reason?: "destination-required";
+  reason?: "destination-required" | "retry-later";
 };
 export type SendMessageResult = ConversationSummary | SendMessageNotSubmitted;
 
@@ -1684,6 +1719,12 @@ export type AppRequests = {
   /** Hearthside: spend one manual usage reset. Only ever from a confirmed press. */
   useGptReset(input: GptResetRequest): GptResetOutcome;
   listMemory(agentId: string): MemoryOverview;
+  /** Local inspection; clean state triggers a fresh overview on the same connection. */
+  checkMemoryStatus(agentId: string): MemoryStatusCheck;
+  inspectMemoryChanges(agentId: string): MemoryReviewInventory;
+  previewMemorySave(agentId: string, token: string, paths: string[]): MemoryReviewProposal;
+  applyMemorySave(agentId: string, token: string): MemoryReviewOutcome;
+  memorySaveOutcome(agentId: string, token: string): MemoryReviewOutcome;
   readMemoryFile(agentId: string, path: string): string;
   /** `expected`: the file as the editor loaded it. The save is refused if the file has changed since. */
   /** A string is the loaded text (including an empty file); null requires a new path. */
@@ -1740,8 +1781,10 @@ export type AppRequests = {
   importConnectors(picks: Array<{ from: string; name: string }>, agentIds: string[]): number;
   /** Hearthside: the built-in calendar between two moments (epoch ms). */
   listCalendar(fromMs: number, toMs: number): CalendarOccurrence[];
-  /** Access-checked next calendar occurrence for one companion's Presence view. */
+  /** Access-checked current-or-next calendar occurrence for one companion's Presence view. */
   getPresenceCalendar(agentId: string, fromMs: number, toMs: number): PresenceCalendarSummary;
+  /** Ownership-filtered aggregate; individual bot identities never cross IPC. */
+  getPresenceChannels(agentId: string): PresenceChannelSummary;
   saveCalendarEvent(input: CalendarEventInput): CalendarEvent;
   deleteCalendarEvent(id: string): void;
   listCalendarSubscriptions(): CalendarSubscription[];
@@ -1808,8 +1851,14 @@ export type AppRequests = {
   listMutedChannels(accountId: string, agentId: string): MutedChannel[];
   /** Hearthside: where a Discord bot's server messages go; re-points existing channels. */
   setChannelChatMode(accountId: string, mode: ChannelChatMode, agentId: string): void;
+  /** Hearthside: a Discord bot's servers and channels, with the permission mode set for each. */
+  listDiscordPlaces(accountId: string, agentId: string): DiscordPlaces;
+  /** Hearthside: set (or with null clear) the permission mode for one server or channel of a Discord bot. */
+  setDiscordPlaceMode(accountId: string, kind: "server" | "channel", id: string, mode: DiscordPlaceMode | null, agentId: string): void;
   /** Hearthside: take on a bot that isn't assigned to a companion yet. */
   claimChannelBot(channelId: string, accountId: string, agentId: string): ChannelAccount;
+  /** Hearthside: remove a leftover bot that belongs to no companion. */
+  removeUnassignedChannelBot(channelId: string, accountId: string): void;
   /** Hearthside: what moving a bot to another companion would do; ask before doing it. */
   previewChannelBotReassign(channelId: string, accountId: string, toAgentId: string): ChannelBotReassign;
   /**
@@ -1838,8 +1887,13 @@ export type AppRequests = {
    */
   approvePairing(input: { channelId: string; accountId: string; code: string; agentId: string }): void;
   listChannelRoutes(agentId: string): ChannelRoute[];
+  /** Hearthside: channel id → ISO time of the newest message that channel delivered to this companion lately. */
+  channelActivity(agentId: string): Record<string, string>;
   removeChannelRoute(channelId: string, accountId: string, chatId: string, agentId: string): void;
   listSchedules(agentId: string): Schedule[];
+  /** Letta Cloud's durable schedule store; separate from this runtime's cron file. */
+  listCloudSchedules(agentId: string): CloudSchedule[];
+  listCloudScheduleRuns(agentId: string, id: string): ScheduleRun[];
   addSchedule(input: ScheduleInput): Schedule;
   updateSchedule(id: string, input: Partial<ScheduleInput>): Schedule;
   setSchedulePaused(id: string, paused: boolean): void;
@@ -2005,3 +2059,15 @@ export type ConnectorInput = {
   preset?: string;
 };
 export type ConnectorImport = { from: string; name: string; kind: "command" | "url"; summary: string; already: boolean };
+
+/** Hearthside: the permission mode a channel reply runs at, in the connector's own words. */
+export type DiscordPlaceMode = "standard" | "acceptEdits" | "unrestricted";
+/**
+ * Hearthside: a Discord bot's servers and channels. `mode` is what is set for
+ * that place itself; null means it follows the level above (channel → server →
+ * the bot's own `botMode`).
+ */
+export type DiscordPlaces = {
+  botMode: DiscordPlaceMode;
+  servers: Array<{ id: string; name: string; mode: DiscordPlaceMode | null; channels: Array<{ id: string; name: string; mode: DiscordPlaceMode | null }> }>;
+};

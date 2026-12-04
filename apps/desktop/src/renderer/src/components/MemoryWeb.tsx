@@ -259,6 +259,7 @@ type MemoryWebProps = {
   files: MemoryFile[];
   onOpenFile: (path: string) => void;
   loading?: boolean;
+  syncPaused?: boolean;
   error?: string | null;
 };
 
@@ -282,7 +283,7 @@ export function MemoryWeb({ loading = false, error, ...props }: MemoryWebProps) 
   </div>;
 }
 
-export function MemoryWebContent({ agentId, files, onOpenFile, graph }: MemoryWebProps & { graph: Graph }) {
+export function MemoryWebContent({ agentId, files, onOpenFile, graph, syncPaused }: MemoryWebProps & { graph: Graph }) {
   const hiddenIndexCount = files.length - graph.nodes.length;
   const [{ selected, category }, navigate] = useReducer(memoryNavigation, { selected: null, category: null });
   const setSelected = useCallback((path: string | null) => navigate({ type: "select", path }), []);
@@ -316,6 +317,7 @@ export function MemoryWebContent({ agentId, files, onOpenFile, graph }: MemoryWe
     setSha(null);
     setDay(null);
     setDreamsOnly(false);
+    if (syncPaused) return;
     const loadActivity = () => {
       const request = ++activityRequest.current;
       void window.bridge.listMemoryActivity(agentId, ACTIVITY_LIMIT).then((history) => {
@@ -333,11 +335,11 @@ export function MemoryWebContent({ agentId, files, onOpenFile, graph }: MemoryWe
       if (event.type === "memory.updated" || event.type === "turn.finished") loadActivity();
     });
     return () => { cancelled = true; unsubscribe(); };
-  }, [agentId]);
+  }, [agentId, syncPaused]);
 
   useEffect(() => {
     setDiffError(null);
-    if (!sha) {
+    if (syncPaused || !sha) {
       setDiff(null);
       return;
     }
@@ -350,7 +352,7 @@ export function MemoryWebContent({ agentId, files, onOpenFile, graph }: MemoryWe
     return () => {
       cancelled = true;
     };
-  }, [agentId, sha]);
+  }, [agentId, sha, syncPaused]);
 
   const highlighted = useMemo(() => new Set(diff?.map((file) => file.path) ?? []), [diff]);
   const visibleCommits = (commits ?? []).filter(
@@ -364,7 +366,7 @@ export function MemoryWebContent({ agentId, files, onOpenFile, graph }: MemoryWe
   }, [graph, selected, setSelected]);
   const [fileChange, setFileChange] = useState<{ agentId: string; path: string; commit: MemoryCommit | null } | null>(null);
   useEffect(() => {
-    if (!selected || typeof window.bridge.listMemoryHistory !== "function") return;
+    if (syncPaused || !selected || typeof window.bridge.listMemoryHistory !== "function") return;
     const path = selected;
     // Primitive effect dependencies below avoid refetching for array identity changes.
     return watchLatestMemoryChange(
@@ -374,7 +376,7 @@ export function MemoryWebContent({ agentId, files, onOpenFile, graph }: MemoryWe
       }),
       (commit) => setFileChange({ agentId, path, commit }),
     );
-  }, [agentId, selected, selectedFile?.content, selectedFile?.description, selectedFile?.system, selectedFile?.size]);
+  }, [agentId, syncPaused, selected, selectedFile?.content, selectedFile?.description, selectedFile?.system, selectedFile?.size]);
   const lastFileChange = fileChange?.agentId === agentId && fileChange.path === selected ? fileChange.commit : null;
   const now = Date.now();
   const connections = selectedFile ? graph.edges
@@ -444,12 +446,16 @@ export function MemoryWebContent({ agentId, files, onOpenFile, graph }: MemoryWe
             </div>
             <div className="border-t border-border px-4 py-3">
               <button type="button" className="button-primary" onClick={() => onOpenFile(selectedFile.path)}>
-                Open in editor
+                {syncPaused ? "Open in Files" : "Open in editor"}
               </button>
             </div>
           </div>
         ) : category !== null ? (
           <MemoryCategoryBreakdown key={category} graph={graph} category={category} onSelect={selectMemory} />
+        ) : syncPaused ? (
+          <div className="memory-activity-scroll px-4 py-3">
+            <p className="text-sm text-muted">Activity history is unavailable while sync is paused. Select a memory to read the local copy.</p>
+          </div>
         ) : (
           <div className="memory-activity-scroll">
             <div className="border-b border-border px-4 py-3">

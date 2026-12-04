@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BrandLogo, brandFor } from "./BrandLogo";
+import { DiscordPlaces } from "./DiscordPlaces";
 import { useAppStore } from "../store";
 import type { ChannelAccess, ChannelAccount, ChannelBotReassign, ChannelChatMode, MutedChannel, ChannelField, ChannelInfo, ChannelPairing, ChannelRoute } from "../types";
 import { ChevronRightIcon, Spinner } from "./icons";
@@ -222,6 +223,8 @@ function ChannelCard({
   agentId,
   agentName,
   nameOf,
+  known,
+  lastMessageAt,
   routes,
   onChanged,
 }: {
@@ -229,6 +232,10 @@ function ChannelCard({
   agentId: string;
   agentName: string;
   nameOf: (id: string | null) => string;
+  /** Whether a companion with this id is on this connection. */
+  known: (id: string) => boolean;
+  /** ISO time this channel last delivered a message to this companion, from anywhere; null when none lately. */
+  lastMessageAt: string | null;
   routes: ChannelRoute[];
   onChanged: () => void;
 }) {
@@ -312,7 +319,15 @@ function ChannelCard({
   // Whose bot is whose: this companion's here, the ones nobody has claimed, this
   // companion's belonging to another connection, then other companions' (shown so
   // they can be recognised and moved, not changed).
-  const { mine, unclaimed, elsewhere, others } = groupChannelBots(accounts, agentId);
+  const { mine, unclaimed: unowned, elsewhere, others } = groupChannelBots(accounts, agentId);
+  // One companion, its own bots (decided 3 Dec). A bot Letta has answering for
+  // another companion belongs on that companion's page, not here; other
+  // companions' bots are not listed at all. What is left to show as unassigned
+  // is a bot nobody has, and one whose companion no longer exists.
+  const unclaimed = unowned.filter((account) => !account.boundAgentId || account.boundAgentId === agentId || !known(account.boundAgentId));
+  // This companion is being reached on this channel, and no bot of its own on
+  // this computer is what delivers it: its bot runs somewhere else (decided 3 Dec).
+  const elsewhereSince = accounts !== null && mine.length === 0 && lastMessageAt ? lastMessageAt : null;
   // Only requests waiting on a bot this companion owns here.
   const waiting = pairingsForOwnBots(pairings, mine);
   // Folded by default; opens by itself while someone is waiting to be approved.
@@ -328,7 +343,7 @@ function ChannelCard({
           )}
         </span>
         <span className="flex items-center gap-2 text-xs text-muted">
-          {accounts === null ? "" : mine.length === 0 ? "Not set up" : mine.some((account) => account.running) ? "Running" : "Stopped"}
+          {accounts === null ? "" : mine.length === 0 ? (elsewhereSince ? "Connected somewhere else" : "Not set up") : mine.some((account) => account.running) ? "Running" : "Stopped"}
           <ChevronRightIcon className={`h-4 w-4 transition-transform ${shown ? "rotate-90" : ""}`} />
         </span>
       </button>
@@ -475,6 +490,7 @@ function ChannelCard({
             </span>
           </div>
         )}
+        {channel.id === "discord" && <DiscordPlaces accountId={account.accountId} agentId={agentId} disabled={busy !== null || held !== null} />}
         {account.allowedUsers.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="text-muted">Allowed:</span>
@@ -505,49 +521,42 @@ function ChannelCard({
 
       {unclaimed.length > 0 && (
         <div className="grid gap-1.5">
-          <span className="text-xs font-medium text-ink-700">Not assigned to a companion yet</span>
-          <p className="text-xs text-muted">
-            {unclaimed.length === 1 ? "This bot was" : "These bots were"} set up before bots belonged to a particular companion, so
-            Hearthside doesn't know who {unclaimed.length === 1 ? "it" : "they"} should answer for. {unclaimed.length === 1 ? "It stays" : "They stay"} switched
-            off until you say — nothing is assigned on its own, not even to the companion you happen to have open. Giving a bot to a
-            companion doesn't start it either; you do that afterwards.
-          </p>
-          {unclaimed.map((account) => (
-            <div key={account.accountId} className="grid gap-1 rounded-xl bg-surface-secondary px-3 py-2 text-sm">
-              <div className="flex items-center gap-3">
+          <span className="text-xs font-medium text-ink-700">Not assigned to a companion</span>
+          {unclaimed.map((account) => {
+            // Its companion is gone: there is nobody to give it back to, only to remove it.
+            const orphan = Boolean(account.boundAgentId) && account.boundAgentId !== agentId;
+            return (
+              <div key={account.accountId} className="flex items-center gap-3 rounded-xl bg-surface-secondary px-3 py-2 text-sm">
                 <span className="min-w-0 flex-1 truncate text-ink-900">{account.name}</span>
+                {!orphan && (
+                  <button
+                    type="button"
+                    className="button-secondary"
+                    disabled={busy !== null || !account.claimable}
+                    title={account.claimable ? `Let ${agentName} answer on this bot` : `This bot is set up for ${account.connectionLabel ?? "another connection"}; open Hearthside there to assign it.`}
+                    onClick={() => void act(`claim-${account.accountId}`, () => window.bridge.claimChannelBot(channel.id, account.accountId, agentId))}
+                  >
+                    Give it to {agentName}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="button-secondary"
                   disabled={busy !== null || !account.claimable}
-                  title={account.claimable ? `Let ${agentName} answer on this bot` : `This bot is set up for ${account.connectionLabel ?? "another connection"}; open Hearthside there to assign it.`}
-                  onClick={() => void act(`claim-${account.accountId}`, () => window.bridge.claimChannelBot(channel.id, account.accountId, agentId))}
+                  title={account.claimable ? undefined : `This bot is set up for ${account.connectionLabel ?? "another connection"}; open Hearthside there to remove it.`}
+                  onClick={() => void act(`remove-${account.accountId}`, () => window.bridge.removeUnassignedChannelBot(channel.id, account.accountId))}
                 >
-                  Give it to {agentName}
+                  Remove
                 </button>
               </div>
-              {/* Letta's own binding, offered as a hint and nothing more: on
-                  Telegram it can come from a chat someone approved on the wrong
-                  page, so it is never acted on without being asked. */}
-              {account.boundAgentId && (
-                <span className="text-xs text-muted">
-                  Letta currently sends its messages to {nameOf(account.boundAgentId)}. Claiming checks its existing chats too; it won't
-                  silently move another companion's chats. To change its owner, claim it for its existing companion first, then reassign it.
-                </span>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
       {elsewhere.length > 0 && (
         <div className="grid gap-1.5">
           <span className="text-xs font-medium text-ink-700">{agentName}'s bots on another setup</span>
-          <p className="text-xs text-muted">
-            {elsewhere.length === 1 ? "This bot belongs" : "These bots belong"} to {agentName} on another connection, so
-            {elsewhere.length === 1 ? " it isn't" : " they aren't"} running here and can't be changed from here. A bot only ever polls in
-            one place. Open Hearthside on that connection to change {elsewhere.length === 1 ? "it" : "them"}.
-          </p>
           {elsewhere.map((account) => (
             <div key={account.accountId} className="flex items-center gap-3 rounded-xl bg-surface-secondary px-3 py-2 text-sm">
               <span className="min-w-0 flex-1 truncate text-ink-800">{account.name}</span>
@@ -559,97 +568,6 @@ function ChannelCard({
         </div>
       )}
 
-      {others.length > 0 && (
-        <details className="group grid gap-1.5">
-          <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs text-muted hover:text-ink-800">
-            <ChevronRightIcon className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
-            {others.length} {others.length === 1 ? "bot belongs" : "bots belong"} to your other companions
-          </summary>
-          <p className="text-xs text-muted">
-            These keep answering for their own companion. You can't change them from {agentName}'s page — open that companion's
-            channels instead, or move a bot over here.
-          </p>
-          {others.map((account) => (
-            <div key={account.accountId} className="grid gap-1.5 rounded-xl bg-surface-secondary px-3 py-2">
-              <div className="flex items-center gap-3 text-sm">
-                <span className={`h-2 w-2 shrink-0 rounded-full ${account.running ? "bg-success" : "bg-muted-light"}`} />
-                <span className="min-w-0 flex-1 truncate text-ink-800">
-                  {account.name}
-                  <span className="text-xs text-muted"> · answers for {nameOf(account.ownerAgentId)}</span>
-                </span>
-                <button
-                  type="button"
-                  className="button-secondary"
-                  disabled={busy !== null || !account.here || account.unfinishedMove !== null}
-                  title={
-                    account.unfinishedMove
-                      ? "A move of this bot didn't finish. Its own companion's page can finish it or put it back."
-                      : account.here
-                        ? undefined
-                        : `This bot is set up for ${account.connectionLabel ?? "another connection"}.`
-                  }
-                  onClick={() => void act(`move-${account.accountId}`, async () => {
-                    setMoving(await window.bridge.previewChannelBotReassign(channel.id, account.accountId, agentId));
-                  })}
-                >
-                  Move to {agentName}…
-                </button>
-              </div>
-              {/* What is confirmed is what the preview said, not what happens to
-                  be selected when the button is pressed: the companion it came
-                  from, the companion it goes to and the connection all travel
-                  with the request, and the main process refuses the move if any
-                  of them has changed since. */}
-              {moving?.accountId === account.accountId && (
-                <div role="alert" className="grid gap-2 rounded-xl border border-accent/30 px-3 py-2 text-xs">
-                  <span className="text-ink-800">
-                    Move <span className="font-medium">{account.name}</span> from {nameOf(moving.fromAgentId)} to {nameOf(moving.toAgentId)}?
-                    {" "}
-                    {moving.movingRoutes === 0
-                      ? "It has no connected chats yet."
-                      : `Its ${moving.movingRoutes} connected ${moving.movingRoutes === 1 ? "chat comes" : "chats come"} across too, so the people in ${moving.movingRoutes === 1 ? "it" : "them"} will be talking to ${nameOf(moving.toAgentId)} from then on.`}
-                    {" "}
-                    {nameOf(moving.fromAgentId)} stops answering on this bot.
-                    {moving.resetChats > 0 && (
-                      <>
-                        {" "}
-                        {moving.resetChats === 1 ? "One of those chats has" : `${moving.resetChats} of those chats have`} their own chat
-                        with {nameOf(moving.fromAgentId)}; {moving.resetChats === 1 ? "it carries on" : "they carry on"} in
-                        {" "}{nameOf(moving.toAgentId)}'s main chat instead. What was said before stays with {nameOf(moving.fromAgentId)} and
-                        isn't moved or shown to {nameOf(moving.toAgentId)}.
-                      </>
-                    )}
-                    {" "}
-                    {moving.running ? "The bot is switched off while this happens, then started again." : "The bot stays switched off."}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button type="button" className="button-secondary" disabled={busy !== null} onClick={() => setMoving(null)}>
-                      Keep it where it is
-                    </button>
-                    <button
-                      type="button"
-                      className="button-primary"
-                      disabled={busy !== null}
-                      onClick={() => void act(`moved-${account.accountId}`, async () => {
-                        await window.bridge.reassignChannelBot({
-                          channelId: moving.channelId,
-                          accountId: moving.accountId,
-                          fromAgentId: moving.fromAgentId,
-                          toAgentId: moving.toAgentId,
-                          connection: moving.connection,
-                        });
-                        setMoving(null);
-                      })}
-                    >
-                      Move it to {nameOf(moving.toAgentId)}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          ))}
-        </details>
-      )}
 
       {waiting.length > 0 && (
         <div className="grid gap-1.5">
@@ -767,17 +685,39 @@ function ChannelCard({
           }}
         />
       ) : (
+        elsewhereSince ? (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+            <span className="h-2 w-2 shrink-0 rounded-full bg-success" aria-hidden />
+            <span className="text-ink-900">Connected somewhere else</span>
+            <span className="text-xs text-muted" title={new Date(elsewhereSince).toLocaleString()}>last message {timeAgo(elsewhereSince)}</span>
+            <button type="button" className="ml-auto text-xs text-muted hover:text-ink-800 hover:underline" onClick={() => setAdding(true)}>
+              Set up here instead
+            </button>
+          </div>
+        ) : (
         <div>
           <button type="button" className={mine.length ? "button-secondary" : "button-primary"} onClick={() => setAdding(true)}>
             {mine.length ? `Connect another bot for ${agentName}` : `Connect a ${channel.name} bot for ${agentName}`}
           </button>
         </div>
+        )
       )}
         </>
       )}
       {(error ?? loadError) && <p className="break-words text-xs text-error">{error ?? loadError}</p>}
     </section>
   );
+}
+
+/** "5 minutes ago", for a time that is always in the past. */
+function timeAgo(iso: string): string {
+  const minutes = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60_000));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} ${hours === 1 ? "hour" : "hours"} ago`;
+  const days = Math.round(hours / 24);
+  return `${days} ${days === 1 ? "day" : "days"} ago`;
 }
 
 export function ChannelsView() {
@@ -787,9 +727,14 @@ export function ChannelsView() {
   const backend = useAppStore((state) => state.connection?.backend);
   // A bot can belong to a companion that isn't in this list (another connection's).
   const nameOf = useCallback((id: string | null) => agents.find((agent) => agent.id === id)?.name ?? "another companion", [agents]);
+  const known = useCallback((id: string) => agents.some((agent) => agent.id === id), [agents]);
   const [channels, setChannels] = useState<ChannelInfo[] | null>(null);
   const [routes, setRoutes] = useState<ChannelRoute[]>([]);
   const [error, setError] = useState<string | null>(null);
+  // When each channel last delivered a message to this companion, wherever its
+  // bot runs. Kept with the companion it was asked for, so switching companion
+  // never shows the previous one's answer.
+  const [activity, setActivity] = useState<{ agentId: string; at: Record<string, string> } | null>(null);
 
   const refresh = useCallback(async () => {
     if (!agentId) return;
@@ -797,6 +742,8 @@ export function ChannelsView() {
       const [list, chatRoutes] = await Promise.all([window.bridge.listChannels(), window.bridge.listChannelRoutes(agentId)]);
       setChannels(list);
       setRoutes(chatRoutes);
+      // Extra, and never a reason for the page to fail.
+      void Promise.resolve().then(() => window.bridge.channelActivity(agentId)).then((at) => setActivity({ agentId, at }), () => undefined);
       // It worked, so whatever went wrong last time is no longer true.
       setError(null);
     } catch (failure) {
@@ -842,7 +789,7 @@ export function ChannelsView() {
               )}
               {agentId &&
                 channels?.map((channel) => (
-                  <ChannelCard key={channel.id} channel={channel} agentId={agentId} agentName={agentName} nameOf={nameOf} routes={routes} onChanged={() => void refresh()} />
+                  <ChannelCard key={channel.id} channel={channel} agentId={agentId} agentName={agentName} nameOf={nameOf} known={known} lastMessageAt={activity?.agentId === agentId ? activity.at[channel.id] ?? null : null} routes={routes} onChanged={() => void refresh()} />
                 ))}
             </>
           )}
