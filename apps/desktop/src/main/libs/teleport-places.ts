@@ -47,14 +47,14 @@ export type PlacesInput = {
    */
   channelRefusal: string | null;
   /**
-   * Whether Letta names a verified live listener for this conversation now.
+   * Fresh ownership evidence: a live listener, verified idle, or unknown.
    *
    * Freshly read, like `observedConnectionId`, and independent of it: an owner
    * can be verified live without this app being able to say *which* computer it
    * is. That is precisely when "continue where it's running" is the only honest
    * offer, so it is driven from this rather than from a named place.
    */
-  ownerIsLive: boolean;
+  ownerState: "live" | "idle" | "unknown";
   /**
    * Why this app cannot host the conversation's turns itself, or null when it
    * can. Channel compatibility belongs here: see `appLocalChannelRefusal`.
@@ -103,7 +103,7 @@ export function executionPlaces(input: PlacesInput): ExecutionPlace[] {
 
   // Continuing is offered only while something really is running. Offering it
   // against an idle chat would be an affordance for work that does not exist.
-  if (placeable && input.ownerIsLive) {
+  if (placeable && input.ownerState === "live") {
     places.push(place({
       id: FOLLOW_PLACE_ID,
       kind: "follow",
@@ -132,9 +132,11 @@ export function executionPlaces(input: PlacesInput): ExecutionPlace[] {
       current: false,
       selectedDestination: input.appLocalSelected,
       blanket: null,
-      refusal: input.ownerIsLive
+      refusal: input.ownerState === "live"
         ? "This conversation is running somewhere right now. Continue it there, or wait until it finishes."
-        : input.appLocalRefusal,
+        : input.ownerState === "unknown"
+          ? "Hearthside couldn't verify whether this conversation is running. Check again before choosing where it runs."
+          : input.appLocalRefusal,
     }));
   }
 
@@ -190,6 +192,7 @@ export function executionPlaces(input: PlacesInput): ExecutionPlace[] {
 
 /** A reason no place at all can accept this conversation. */
 function blanketRefusal(input: PlacesInput): string | null {
+  if (input.ownerState === "unknown") return "Hearthside couldn't verify whether this conversation is running. Check again before choosing where it runs.";
   if (input.channelRefusal) return input.channelRefusal;
   if (!input.backendIsCloud) return "Moving a conversation while it runs needs Letta Cloud.";
   if (input.conversationIsNew) return "Send a message first; there's no conversation to move yet.";
@@ -304,9 +307,11 @@ export function boundChannelRoutes<Route extends RouteBinding>(routes: Route[], 
 
 /** One bot behind a channel route bound to the conversation, and who runs it. */
 export type ChannelHost = {
+  /** Positive evidence of a local settings record, not an inferred global owner. */
+  recorded: boolean;
   channelId: string;
   accountId: string;
-  /** The companion the bot is assigned to, or null when it is unclaimed. */
+  /** The locally recorded companion, or null when no companion is recorded. */
   agentId: string | null;
   /** Whether the bot is recorded against the connection Hearthside is on now. */
   here: boolean;
@@ -392,25 +397,25 @@ export function appLocalChannelRefusal(input: {
     return `Hearthside couldn't check whether ${list}'s bot for this chat runs here, so it won't take the chat's turns. Nothing was changed. Try again in a moment.`;
   }
   for (const route of input.bound) {
-    const host = input.hosts.find((candidate) => candidate.accountId === route.accountId);
+    const host = input.hosts.find((candidate) => candidate.channelId === route.channelId && candidate.accountId === route.accountId);
     const name = friendlyChannel(route.channelId);
-    if (!host) {
-      return `Hearthside couldn't tell which companion runs ${name}'s bot for this chat, so it won't take the chat's turns. Nothing was changed. Open Channels to check that bot, then choose again.`;
+    if (!host || !host.recorded) {
+      return `Hearthside has no local ownership evidence for ${name}'s bot for this chat, so it can't confirm this app serves it. Nothing was changed. Check the setup that runs that bot, or carry on in ${name}.`;
     }
     if (host.transferPending) {
       return `${name}'s bot for this chat is part way through moving to another companion, so it isn't answering. Nothing was changed. Finish or undo that move in Channels, then choose again.`;
     }
-    if (!host.agentId) {
-      return `${name}'s bot for this chat isn't assigned to a companion, so Hearthside can't tell whether this app serves it. Nothing was changed. Claim that bot in Channels, then choose again.`;
-    }
-    if (host.agentId !== input.agentId) {
-      return `${name}'s bot for this chat belongs to another companion, so this app isn't what answers its messages. Nothing was changed. Open that companion to change where its chat runs.`;
+    if (!host.agentId && host.hearthsideOwned) {
+      return `${name}'s bot has a local Hearthside record that isn't assigned to a companion. Nothing was changed. Check that bot in Channels, then choose again.`;
     }
     if (!host.here) {
-      return `${name}'s bot for this chat is set up for another Hearthside connection, so this app isn't what answers its messages. Nothing was changed. Use the computer that runs that bot, or carry on in ${name}.`;
+      return `${name}'s bot for this chat isn't recorded for this Hearthside connection, so Hearthside can't confirm this app answers its messages. Nothing was changed. Use the computer that runs that bot, or carry on in ${name}.`;
     }
     if (!host.hearthsideOwned) {
       return `Hearthside didn't record ${name}'s bot for this chat as its own, so it can't say this app is what answers its messages. Nothing was changed. Open Channels to check that bot, then choose again.`;
+    }
+    if (host.agentId !== input.agentId) {
+      return `${name}'s bot for this chat belongs to another companion, so this app isn't what answers its messages. Nothing was changed. Open that companion to change where its chat runs.`;
     }
   }
   if (input.service === "running") {
@@ -418,7 +423,7 @@ export function appLocalChannelRefusal(input: {
     // answer can make the record true: the record is what this app intends, the
     // binding is what reaches Discord.
     for (const route of input.bound) {
-      const host = input.hosts.find((candidate) => candidate.accountId === route.accountId)!;
+      const host = input.hosts.find((candidate) => candidate.channelId === route.channelId && candidate.accountId === route.accountId)!;
       const name = friendlyChannel(route.channelId);
       if (host.runtimeBinding !== null && host.runtimeBinding !== input.agentId) {
         return `${name}'s bot for this chat is answering for another companion, which disagrees with what Hearthside recorded for it — so this app isn't reliably what answers its messages. Nothing was changed. Open Channels to sort that bot out, then choose again.`;

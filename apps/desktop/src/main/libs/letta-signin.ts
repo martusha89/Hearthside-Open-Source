@@ -93,6 +93,7 @@ export async function signInWithLetta(): Promise<LettaOAuthCredential> {
     generation++;
     retryDelay = FIRST_RETRY_MS;
     refreshHalted = false;
+    forgetRefusals();
     saveLettaCredential(credential, true);
     scheduleRefresh(credential);
     notify(credential.accessToken);
@@ -117,6 +118,7 @@ export async function signOutOfLetta(): Promise<void> {
   stopRefresh();
   retryDelay = FIRST_RETRY_MS;
   refreshHalted = false;
+  forgetRefusals();
   saveLettaCredential(null);
   if (credential) await revokeCredential(credential, lettaOAuthClientId());
 }
@@ -148,10 +150,38 @@ function stopRefresh(): void {
  * (Timers also can't wait longer than ~24.8 days: a longer delay fires at once.)
  */
 const MAX_TIMER_MS = REFRESH_MARGIN_MS;
-/** A failed refresh is tried again after a minute, then less and less often. */
+/**
+ * A failed refresh is tried again after a minute, then less often, but never
+ * less than every five minutes: a refresh is only ever due when the token is
+ * about to run out or has, so once the network is back the runtime must not
+ * be left holding a dead token for long. Only the retries themselves slow the
+ * retrying down. A refresh asked for by something that needs a token now (a
+ * backup, a list of models) is an attempt of its own; several of those failing
+ * in a row used to push the next retry out to half an hour.
+ */
 const FIRST_RETRY_MS = 60_000;
-const SLOWEST_RETRY_MS = 30 * 60_000;
+const SLOWEST_RETRY_MS = 5 * 60_000;
 let retryDelay = FIRST_RETRY_MS;
+/** What asked for a refresh: the retry after a failure, or anything else (the clock, waking, a caller needing a token). */
+type RefreshOrigin = "retry" | "other";
+
+/**
+ * Refusals Letta gave a refresh without saying why (LettaOAuthError's
+ * unexplainedRefusal). One may be a proxy or a firewall, so the sign-in is
+ * kept and tried again. The rule that ends it: REFUSALS_BEFORE_EXPIRED such
+ * answers, each at least REFUSAL_SPACING_MS after the one before (so a burst
+ * of calls in one bad moment counts once), and the token itself has run out,
+ * so nothing works any more and there is nothing left to protect by waiting.
+ * Then the person is told to sign in again, rather than retrying for ever.
+ */
+const REFUSALS_BEFORE_EXPIRED = 3;
+const REFUSAL_SPACING_MS = 60_000;
+let refusals = 0;
+let lastRefusalAt = 0;
+function forgetRefusals(): void {
+  refusals = 0;
+  lastRefusalAt = 0;
+}
 /** Set when refreshing was stopped on purpose (the result can't be kept); a new sign-in clears it. */
 let refreshHalted = false;
 
@@ -166,13 +196,13 @@ function scheduleRefresh(credential: LettaOAuthCredential): void {
   refreshTimer.unref?.();
 }
 
-async function refreshNow(): Promise<LettaOAuthCredential | null> {
+async function refreshNow(origin: RefreshOrigin = "other"): Promise<LettaOAuthCredential | null> {
   const current = getLettaCredential();
   if (!current) return null;
   const started = generation;
   if (refreshing?.generation === started && refreshing.refreshToken === current.refreshToken) return refreshing.promise;
   stopRefresh();
-  const promise = performRefresh(current, started).finally(() => {
+  const promise = performRefresh(current, started, origin).finally(() => {
     // A new sign-in may already have started its own refresh.
     if (refreshing?.promise === promise) refreshing = null;
   });
@@ -180,7 +210,7 @@ async function refreshNow(): Promise<LettaOAuthCredential | null> {
   return promise;
 }
 
-async function performRefresh(current: LettaOAuthCredential, started: number): Promise<LettaOAuthCredential | null> {
+async function performRefresh(current: LettaOAuthCredential, started: number, origin: RefreshOrigin): Promise<LettaOAuthCredential | null> {
   const stillCurrent = () => {
     const saved = getLettaCredential();
     return started === generation && saved?.refreshToken === current.refreshToken && saved.accessToken === current.accessToken;
@@ -190,6 +220,7 @@ async function performRefresh(current: LettaOAuthCredential, started: number): P
     if (!stillCurrent()) return null;
     saveLettaCredential(next);
     retryDelay = FIRST_RETRY_MS;
+    forgetRefusals();
     scheduleRefresh(next);
     notify(next.accessToken);
     return next;
@@ -209,16 +240,31 @@ async function performRefresh(current: LettaOAuthCredential, started: number): P
     } else if (error instanceof LettaOAuthError && error.permanent) {
       stopRefresh();
       refreshFailure?.(`Your Letta sign-in has expired (${message}). Sign in again in Settings.`);
+    } else if (error instanceof LettaOAuthError && error.unexplainedRefusal && refusedForGood(current)) {
+      // Letta keeps turning this sign-in down and its token has run out: it is
+      // finished, whatever words Letta did or didn't use. Said the same way.
+      stopRefresh();
+      refreshFailure?.(`Your Letta sign-in has expired (${error.detail}). Sign in again in Settings.`);
     } else {
       // Network blips, server errors, rate limits and answers that don't say the
       // sign-in is finished: keep it and try again, a little less often each time
-      // so a long outage isn't asked about every minute.
-      refreshTimer = setTimeout(() => void refreshNow(), retryDelay);
+      // a retry itself fails, so a long outage isn't asked about every minute.
+      if (origin === "retry") retryDelay = Math.min(retryDelay * 2, SLOWEST_RETRY_MS);
+      refreshTimer = setTimeout(() => void refreshNow("retry"), retryDelay);
       refreshTimer.unref?.();
-      retryDelay = Math.min(retryDelay * 2, SLOWEST_RETRY_MS);
     }
     return null;
   }
+}
+
+/** Count one more unexplained refusal; true once the rule above says the sign-in is finished. */
+function refusedForGood(current: LettaOAuthCredential): boolean {
+  const now = Date.now();
+  if (refusals === 0 || now - lastRefusalAt >= REFUSAL_SPACING_MS) {
+    refusals += 1;
+    lastRefusalAt = now;
+  }
+  return refusals >= REFUSALS_BEFORE_EXPIRED && now >= current.expiresAt;
 }
 
 /** A valid access token, refreshing first if it is close to expiry. Null when not signed in. */

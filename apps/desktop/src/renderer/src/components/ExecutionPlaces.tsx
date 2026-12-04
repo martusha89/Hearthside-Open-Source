@@ -54,17 +54,10 @@ function chipName(place: ExecutionPlace): string {
  * is the sort of sentence a template produces and a person has to decode.
  */
 function chosenLine(place: ExecutionPlace): string {
+  if (place.moveBlocked) return `Saved destination: ${chipName(place)}. Its availability needs checking.`;
   if (place.kind === "follow") return "Your next message goes where this conversation is already running.";
-  if (place.kind === "app") return "Nothing is running in this conversation. Its next message runs here, in this app.";
-  return `Nothing is running in this conversation. Its next message goes to ${place.name}.`;
-}
-
-/** What each entry does, in the terms it matters in. */
-function placeDetail(place: ExecutionPlace): string | null {
-  if (place.kind === "app") return "Hearthside runs it here. Nothing is moved, so a connected message channel keeps working.";
-  if (place.kind === "follow") return "Sends your next message to wherever the conversation is running now. Nothing is moved.";
-  if (place.kind === "this-pc") return "Run tools on this computer";
-  return null;
+  if (place.kind === "app") return "The next message is set to run here, in this app.";
+  return `The next message is set to go to ${place.name}.`;
 }
 
 /**
@@ -100,7 +93,10 @@ export function ExecutionPlaces({ compact = false }: { compact?: boolean }) {
   const ready = useAppStore((state) => state.connection?.status === "ready");
   const epoch = useAppStore((state) => state.backendEpoch);
   const move = useAppStore((state) => state.moveConversation);
-  const [places, setPlaces] = useState<ExecutionPlace[] | null>(null);
+  const refresh = useAppStore((state) => state.refreshExecutionPlaces);
+  const channelService = useAppStore((state) => state.channelService);
+  const [snapshot, setSnapshot] = useState<{ id: string; epoch: number; items: ExecutionPlace[] } | null>(null);
+  const places = ready && snapshot?.id === id && snapshot.epoch === epoch ? snapshot.items : null;
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   // Reads from a previous chat or account must never land on this one.
@@ -112,27 +108,30 @@ export function ExecutionPlaces({ compact = false }: { compact?: boolean }) {
   const placesIdentity = useAppStore((state) => {
     const execution = id ? state.chats[id]?.execution : undefined;
     return JSON.stringify([execution?.selected ?? null, execution?.moveFrom?.connectionId ?? null,
-      execution?.provenance ?? null, execution?.status === "confirmed", execution?.observed?.deviceId ?? null]);
+      execution?.provenance ?? null, execution?.status, execution?.pendingDelivery ?? null,
+      execution?.observed?.connectionId ?? null, execution?.observed?.deviceId ?? null]);
   });
 
   const load = useCallback(() => {
-    if (!id || !ready) return;
     const mine = ++generation.current;
-    const current = () => mine === generation.current && useAppStore.getState().backendEpoch === epoch && useAppStore.getState().activeId === id;
+    setSnapshot(null);
+    setError(null);
+    if (!id || !ready) { setLoading(false); return; }
+    const current = () => mine === generation.current && useAppStore.getState().backendEpoch === epoch && useAppStore.getState().activeId === id && useAppStore.getState().connection?.status === "ready";
     setLoading(true);
-    void window.bridge.listExecutionPlaces(id).then(
-      (items) => { if (current()) { setPlaces(items); setError(null); } },
-      (failure: unknown) => { if (current()) setError(failure instanceof Error ? failure.message : String(failure)); },
+    void refresh(id, current).then(
+      (items) => { if (current()) { setSnapshot({ id, epoch, items }); setError(null); } },
+      (failure: unknown) => { if (current()) { setSnapshot(null); setError(failure instanceof Error ? failure.message : String(failure)); } },
     ).finally(() => { if (current()) setLoading(false); });
-  }, [id, ready, epoch]);
+  }, [id, ready, epoch, refresh]);
 
-  useEffect(() => { setPlaces(null); setError(null); }, [id, epoch]);
+  useEffect(() => { setSnapshot(null); setError(null); }, [id, epoch]);
   // On opening the chat, and again whenever a move or a destination choice
   // changes what is true.
-  useEffect(() => { load(); }, [load, moveRevision, placesIdentity]);
+  useEffect(() => { load(); return () => { generation.current += 1; }; }, [load, moveRevision, placesIdentity, channelService]);
 
   const here = places?.find((place) => place.current) ?? null;
-  // Where the next message goes, when nothing is running. Never a stand-in for
+  // The saved next destination, whose availability may be unknown. Never a stand-in for
   // `here`: "selected" and "running" are different facts.
   const next = here ? null : places?.find((place) => place.selectedDestination) ?? null;
   const notice = moveNotice(moveState);
@@ -142,19 +141,25 @@ export function ExecutionPlaces({ compact = false }: { compact?: boolean }) {
   // below: asking again about the move that stalled.
   const busy = inFlight || Boolean(chat?.moveSending);
   const attention = !ready || Boolean(error) || Boolean(chat?.moveError) || (notice ? notice.tone !== "progress" : false);
-  const label = here ? here.name : next ? chipName(next) : places ? "Choose a computer" : loading ? "Checking…" : "Where it runs";
+  // Decided 3 Dec: nobody has to choose. A chat held somewhere goes there, and
+  // a chat nothing runs goes here; this list is only for overriding that. So
+  // with nothing chosen, the row the next message will use is still marked.
+  const execution = chat?.execution;
+  const implied = here || next || !places || !execution || execution.requiresDestination ? null
+    : places.find((place) => place.kind === (execution.followsOwner ? "follow" : "app")) ?? null;
+  const marked = here ?? next ?? implied;
+  const label = marked ? chipName(marked) : loading ? "Checking…" : "Where it runs";
   const chosen = here ? null : next ? chosenLine(next) : null;
-  const deadEnd = deadEndReason(places, { ready, busy });
 
   return <DropdownMenu.Root onOpenChange={(open) => { if (open) load(); }}>
     <DropdownMenu.Trigger
       className={`chip min-w-0 whitespace-nowrap ${compact ? "composer-destination" : "max-w-[14rem]"}`}
-      title={here ? `Running on ${here.name}` : chosen ?? "Which computer this conversation runs on"}
+      title={here ? `Running on ${here.name}` : chosen ?? (implied ? `Runs on: ${chipName(implied)}` : "Where this conversation runs")}
       aria-label={here
-        ? `Running on ${here.name}. Choose another computer to move this conversation.`
+        ? `Running on ${here.name}. Open to move this conversation.`
         : chosen
           ? `${chosen} Open this to change where it runs.`
-          : "Choose which computer this conversation runs on"}
+          : "Where this conversation runs"}
     >
       <MonitorIcon className="h-3.5 w-3.5 shrink-0" />
       {/* Compact (in the composer): icon only, like the folder and permission
@@ -163,73 +168,42 @@ export function ExecutionPlaces({ compact = false }: { compact?: boolean }) {
         ? attention && <span className="text-warning-strong">!</span>
         : <><span className="truncate">{label}</span><ChevronDownIcon className="h-3 w-3 shrink-0" /></>}
     </DropdownMenu.Trigger>
-    <DropdownMenu.Portal><DropdownMenu.Content side="top" align="start" sideOffset={8} collisionPadding={12} className="z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] w-80 overflow-y-auto rounded-xl border border-border bg-surface p-2 shadow-elevated">
-      <DropdownMenu.Label className="px-2 py-1 text-sm font-medium">Where this conversation runs</DropdownMenu.Label>
-      {/* Not "straight away": a computer part-way through a tool finishes what
-          it took on first, so promising immediacy would be a lie in the one
-          case people notice. */}
-      {/* Both halves of the truth, because which one applies depends on whether
-          anything is running — and the person cannot see that from here. */}
-      <p className="px-2 pb-2 text-xs text-muted">Choosing a computer moves this conversation there. If nothing is running in it, that's where its next message goes. When available, “Run in this app” and “Continue where it's running” do not move the conversation.</p>
+    <DropdownMenu.Portal><DropdownMenu.Content side="top" align="start" sideOffset={8} collisionPadding={12} className="z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] w-64 overflow-y-auto rounded-xl border border-border bg-surface p-2 shadow-elevated">
+      <DropdownMenu.Label className="px-2 py-1 text-sm font-medium">Where this runs</DropdownMenu.Label>
 
-      {!ready && <p role="status" className="px-2 pb-2 text-xs text-muted">Offline — reconnect to move this conversation. Nothing has been moved.</p>}
-      {notice && <div role="status" className={`mx-1 mb-2 rounded-lg px-2 py-1.5 text-xs ${notice.tone === "error" ? "bg-error-light text-error" : notice.tone === "warning" ? "bg-warning-light text-warning-strong" : "bg-surface-secondary text-muted"}`}>
-        <p>{notice.line}</p>
-        <details className="mt-1"><summary className="cursor-pointer">Details</summary><p className="mt-1 whitespace-pre-wrap break-words">{notice.detail}</p></details>
-      </div>}
-
-      {/* Not a grey list with no explanation: the reason, and the one step that
-          changes it. Said before the rows, because it is about all of them. */}
-      {deadEnd && <p role="status" className="mx-1 mb-2 rounded-lg bg-warning-light px-2 py-1.5 text-xs text-warning-strong">{deadEnd}</p>}
+      {!ready && <p role="status" className="px-2 pb-1 text-xs text-muted">Offline</p>}
+      {notice && <p role="status" title={notice.detail} className={`mx-1 mb-1 rounded-lg px-2 py-1 text-xs ${notice.tone === "error" ? "bg-error-light text-error" : notice.tone === "warning" ? "bg-warning-light text-warning-strong" : "bg-surface-secondary text-muted"}`}>{notice.line}</p>}
 
       {places === null
-        ? <p role="status" className="px-2 pb-2 text-xs text-muted">{loading ? "Checking which computers are available…" : ready ? "Open again to look for computers." : ""}</p>
-        : places.length === 0 ? <p role="status" className="px-2 pb-2 text-xs text-muted">No computers to move to. Letta's cloud sandbox and this computer's listener both need to be reachable.</p>
+        ? <p role="status" className="px-2 pb-1 text-xs text-muted">{loading ? "Checking…" : ""}</p>
         : places.map((place) => {
-          // Offline and refused are different facts, and the person acts on them
-          // differently: one waits, the other can't be waited out.
+          // Offline and refused are different facts: one waits, the other can't
+          // be waited out. The row says which in a word; the full reason is on hover.
           const refused = place.current ? null : !place.online ? "Offline — can't be moved to until it's back." : place.moveBlocked ?? null;
           // A move that stalled without a receipt would otherwise be a dead end:
-          // every computer is disabled because a move is "under way", including
-          // the one it stalled on. Asking again about *that* computer is the one
-          // way out, and it is safe — the backend recognises the key it kept and
-          // reports on the existing move rather than starting a second one. Any
-          // other computer stays shut: that would be a new key, and a real
-          // second move. (store.ts already allows exactly this one call.)
+          // every place is disabled because a move is "under way", including the
+          // one it stalled on. Asking again about *that* place is the one way
+          // out, and it is safe — the backend recognises the key it kept and
+          // reports on the existing move rather than starting a second one.
           const retry = isRetryOfSamePlace(moveState, place.id);
           const stuck = Boolean(refused) || !ready || Boolean(chat?.moveSending) || (busy && !retry);
-          // An item that is off only because a move is unsettled must say so.
-          // Otherwise it looks exactly like the one item that does work, and the
-          // person clicks it and nothing happens.
-          const unsettled = refused ?? (!place.current && !retry && busy ? "Can't move anywhere else until this one settles." : null);
-          // The line above already carries one of these reasons, word for word.
-          // Saying it twice in the same inch of screen makes the person read it
-          // twice to find out it was the same thing.
-          const reason = unsettled && deadEnd?.endsWith(unsettled) ? null : unsettled;
+          const isMarked = marked?.id === place.id;
+          const word = place.current ? "now"
+            : !place.online ? "offline"
+            : refused ? "unavailable"
+            : retry && busy ? "ask again"
+            : isMarked ? "next"
+            : "";
           return <DropdownMenu.Item
             key={place.id}
             disabled={place.current || stuck}
+            title={refused ?? undefined}
             onSelect={() => { if (id && !place.current && !stuck) void move(id, place.id); }}
-            className="cursor-pointer rounded-lg px-2 py-2 text-sm outline-none data-[highlighted]:bg-surface-tertiary data-[disabled]:cursor-default data-[disabled]:opacity-100"
+            className={`flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-sm outline-none data-[highlighted]:bg-surface-tertiary data-[disabled]:cursor-default data-[disabled]:opacity-100 ${isMarked ? "bg-surface-secondary" : ""}`}
           >
-            {/* Muted by whether it can be chosen, never by whether its reason
-                happens to be printed on this row. */}
-            <span className={`block ${place.current || !unsettled ? "" : "text-muted"}`}>
-              {place.name}{place.current ? " · running here now" : place.selectedDestination ? " · selected · ready" : ""}
-            </span>
-            {/* Chosen, and nothing running: say so rather than let "ready" read
-                as "busy". Choosing it again re-checks that it still holds. The
-                continue entry is the exception — something *is* running, which
-                is the only reason it is on offer. */}
-            {place.selectedDestination && !place.current && <span className="block text-xs text-muted">{place.kind === "follow"
-              ? "Where the next message goes, wherever the conversation is running."
-              : "Where the next message goes. Nothing is running there now."}</span>}
-            {/* What it does, not how it is plumbed. The listener is real and
-                worth being able to find out about, so it moved into the folded
-                note at the bottom rather than onto this line. */}
-            {placeDetail(place) && <span className="block text-xs text-muted">{placeDetail(place)}</span>}
-            {reason && <span className="block text-xs text-warning-strong">{reason}</span>}
-            {retry && !stuck && !place.current && <span className="block text-xs text-muted">Ask Letta about this move again. It checks the one already asked for; it does not start a second.</span>}
+            <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${place.online ? "bg-success" : "bg-muted-light"}`} />
+            <span className={`min-w-0 flex-1 truncate ${refused ? "text-muted" : ""}`}>{chipName(place)}</span>
+            {word && <span className="shrink-0 text-xs text-muted">{word}</span>}
           </DropdownMenu.Item>;
         })}
 
@@ -238,21 +212,11 @@ export function ExecutionPlaces({ compact = false }: { compact?: boolean }) {
         data-places-refresh
         disabled={!ready || loading}
         onSelect={(event) => { event.preventDefault(); load(); }}
-        className="cursor-pointer rounded-lg px-2 py-2 text-sm outline-none data-[highlighted]:bg-surface-tertiary data-[disabled]:opacity-50"
+        className="cursor-pointer rounded-lg px-2 py-1.5 text-xs text-muted outline-none data-[highlighted]:bg-surface-tertiary data-[disabled]:opacity-50"
       >
         {loading ? "Checking…" : "Check again"}
       </DropdownMenu.Item>
-
-      <div className="mt-1 border-t border-border px-2 pt-2 text-xs text-muted" role="status">
-        {chat?.moveSending && <p>Asking Letta to move it…</p>}
-        {(error || chat?.moveError) && <p role="alert" className="text-error">{error || chat?.moveError}</p>}
-        {!id && <p>Start a chat before choosing where it runs.</p>}
-        <details className="mt-1">
-          <summary className="cursor-pointer">What moving changes</summary>
-          <p className="mt-1">Running it in this app and continuing where it's running are not moves: nothing is handed over, and a message channel connected to this chat keeps working. Everything below is.</p>
-          <p className="mt-1">The conversation itself goes with it — including a reply already in progress, once the computer it's on finishes what it has taken on. The model, permissions, tools and files become the new computer's, not this one's. Anything you have typed and not sent stays here, and nothing already sent is sent again. Your own computer is reached through the listener Letta connects to it by, so it has to be running there.</p>
-        </details>
-      </div>
+      {(error || chat?.moveError) && <p role="alert" className="px-2 py-1 text-xs text-error">{error || chat?.moveError}</p>}
     </DropdownMenu.Content></DropdownMenu.Portal>
   </DropdownMenu.Root>;
 }

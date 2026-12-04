@@ -214,7 +214,17 @@ export async function requestChunks<TResponse extends Reply & { done: boolean }>
   body: Record<string, unknown>,
   timeoutMs = 30_000,
 ): Promise<TResponse[]> {
-  const client = await connect();
+  return withControlClient(lease => requestChunksOn<TResponse>(lease, type, body, timeoutMs));
+}
+
+/** A chunked exchange pinned to the same account as a preceding inspection. */
+export async function requestChunksOn<TResponse extends Reply & { done: boolean }>(
+  { client, generation: expectedGeneration }: ControlLease,
+  type: string,
+  body: Record<string, unknown>,
+  timeoutMs = 30_000,
+): Promise<TResponse[]> {
+  if (generation !== expectedGeneration) throw new Error("The memory connection changed. Refresh again.");
   const requestId = client.nextRequestId(type);
 
   return new Promise((resolve, reject) => {
@@ -230,6 +240,7 @@ export async function requestChunks<TResponse extends Reply & { done: boolean }>
     const stopWatching = client.onDisconnect(() => finish(new Error("Lost the connection to Letta.")));
     const stopListening = client.onMessage((message) => {
       if (!isReply(message, `${type}_response`, requestId)) return;
+      if (generation !== expectedGeneration) { finish(new Error("The memory connection changed. Refresh again.")); return; }
       const chunk = message as TResponse;
       if (chunk.success === false) {
         finish(new Error(chunk.error ?? `${type} failed.`));
@@ -238,6 +249,7 @@ export async function requestChunks<TResponse extends Reply & { done: boolean }>
       chunks.push(chunk);
       if (chunk.done) finish();
     });
+    if (generation !== expectedGeneration) { finish(new Error("The memory connection changed. Refresh again.")); return; }
     client.sendRaw({ type, request_id: requestId, ...body });
   });
 }

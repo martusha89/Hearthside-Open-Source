@@ -1,6 +1,6 @@
 {
   "name": "@hearthside-source/desktop",
-  "version": "0.1.41",
+  "version": "0.1.46",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "description": "Independent source edition desktop client",

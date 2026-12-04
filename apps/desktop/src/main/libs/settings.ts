@@ -642,6 +642,8 @@ export function declinePairingCode(code: string): void {
  * unclaimed bot stays off until someone claims it.
  */
 export type ChannelBotRecord = {
+  /** Legacy records without a protocol cannot prove placement ownership. */
+  channelId?: string;
   connection: string | null;
   owner: "hearthside";
   wanted: boolean;
@@ -790,7 +792,15 @@ export function loadConnectors(): StoredConnector[] {
   });
 }
 
-export function saveConnectors(connectors: StoredConnector[]): void {
+/** A connector's secret fields, for saveConnectors' `cleared`. */
+export type ConnectorSecretField = "env" | "headers" | "oauth";
+
+/**
+ * `cleared`: per connector id, the secret fields the caller is stating outright
+ * (the person emptied them, or typed new ones). Those are written exactly as
+ * given, with nothing carried over from disk.
+ */
+export function saveConnectors(connectors: StoredConnector[], cleared: Readonly<Record<string, readonly ConnectorSecretField[]>> = {}): void {
   const stored = load();
   // What is on disk for each connector, as it is: the list given here was read
   // through loadConnectors, which shows a secret that could not be decrypted as
@@ -799,14 +809,33 @@ export function saveConnectors(connectors: StoredConnector[]): void {
   // sign-in with nothing, and they were gone when the keychain came back.
   // "Unreadable is not absence": such a blob is carried over untouched.
   const before = new Map((stored.connectors ?? []).map((connector) => [connector.id, connector]));
-  const keep = (blob: string | undefined): string | undefined => (storedSecretState(blob) === "unreadable" ? blob : undefined);
+  //
+  // Carried over only for the same connector pointing at the same thing. Once
+  // its address or command has changed, the old keys, headers and sign-in were
+  // for somewhere else: kept, they would be sent to the new address when the
+  // keychain came back. And a field the caller says was cleared stays cleared.
+  type Target = Pick<StoredConnector, "kind" | "command" | "args" | "url" | "transport" | "preset">;
+  const sameTarget = (previous: Target | undefined, next: Target): boolean =>
+    previous !== undefined &&
+    previous.kind === next.kind &&
+    (previous.command ?? "") === (next.command ?? "") &&
+    JSON.stringify(previous.args ?? []) === JSON.stringify(next.args ?? []) &&
+    (previous.url ?? "") === (next.url ?? "") &&
+    (previous.transport ?? "") === (next.transport ?? "") &&
+    (previous.preset ?? "") === (next.preset ?? "");
   save({
     ...stored,
     connectors: connectors.map(({ env, headers, oauth, ...rest }) => {
       const previous = before.get(rest.id);
-      const oauthBlob = oauth ? encodeSecret(JSON.stringify(oauth)) : keep(previous?.oauth);
-      const envBlob = env && Object.keys(env).length ? encodeSecret(JSON.stringify(env)) : keep(previous?.env);
-      const headersBlob = headers && Object.keys(headers).length ? encodeSecret(JSON.stringify(headers)) : keep(previous?.headers);
+      const carry = sameTarget(previous, rest);
+      const stated = cleared[rest.id] ?? [];
+      const keep = (field: ConnectorSecretField): string | undefined => {
+        const blob = previous?.[field];
+        return carry && !stated.includes(field) && storedSecretState(blob) === "unreadable" ? blob : undefined;
+      };
+      const oauthBlob = oauth ? encodeSecret(JSON.stringify(oauth)) : keep("oauth");
+      const envBlob = env && Object.keys(env).length ? encodeSecret(JSON.stringify(env)) : keep("env");
+      const headersBlob = headers && Object.keys(headers).length ? encodeSecret(JSON.stringify(headers)) : keep("headers");
       return {
         ...rest,
         ...(oauthBlob ? { oauth: oauthBlob } : {}),

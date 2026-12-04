@@ -12,6 +12,8 @@ const observers = new Set([
   // Reads the receipts and handover journals kept on this computer; changes nothing.
   "listRecoveryCopies",
   "listModels", "listProviders", "listMemory", "readMemoryFile", "listMemoryHistory",
+  "checkMemoryStatus",
+  "inspectMemoryChanges", "previewMemorySave", "memorySaveOutcome",
   // Reads ChatGPT's usage and lists resets; spending one (useGptReset) is a
   // change to the person's plan and stays behind the lock.
   "getGptUsage",
@@ -22,9 +24,9 @@ const observers = new Set([
   // Asks the Codex CLI whether it is signed in; installing it or signing in
   // (startImageSetup) writes, so that one stays behind the lock.
   "imageConnectStatus",
-  "listCalendar", "getPresenceCalendar", "listCalendarSubscriptions", "calendarAccess", "readImageFile", "getDiagnostics",
+  "listCalendar", "getPresenceCalendar", "getPresenceChannels", "listCalendarSubscriptions", "calendarAccess", "readImageFile", "getDiagnostics",
   "getComputerStatus", "getChannelServiceStatus", "getToolset", "listChannels", "listChannelAccounts", "listPairings",
-  "listMutedChannels", "listChannelRoutes", "listSchedules", "listScheduleRuns", "checkPrograms",
+  "listMutedChannels", "listChannelRoutes", "listSchedules", "listScheduleRuns", "listCloudSchedules", "listCloudScheduleRuns", "checkPrograms",
   "listSkills", "listSkillCatalog", "getUpdateReady", "getAppVersion",
   // The connection check reads and counts; it writes, sends and schedules
   // nothing (capture-diagnostic.ts). Holding the mutation lock for the length

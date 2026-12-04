@@ -101,9 +101,15 @@ export function parkForeignBotsBeforeStart(root: string | null = ownedChannelsRo
         if (!id || account.enabled !== true) continue;
         const record = channelBot(id);
         // Only a bot known to belong to a companion on THIS connection may stay on,
-        // and only if it isn't part-way through a move to another companion. An
-        // unclaimed bot is held too: nothing answers for a companion nobody named.
+        // and only if it isn't part-way through a move to another companion.
         if (record?.connection === current && record.agentId && !record.transfer) continue;
+        // A bot Hearthside has no companion noted for is left as Letta has it
+        // (decided 3 Dec). It used to be switched off here, before the service
+        // even started, so a bot that worked in Letta stopped because Hearthside
+        // opened. Start-up reconciliation decides it once the service can say
+        // who it answers for (see followConnector); only a bot known to be for
+        // another connection, or part-way through a move, is held from here.
+        if (!record?.transfer && !record?.agentId && (!record || record.connection === null || record.connection === current)) continue;
         account.enabled = false;
         changed += 1;
         parked.push(id);

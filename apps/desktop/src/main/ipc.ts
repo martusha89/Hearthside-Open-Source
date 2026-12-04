@@ -27,6 +27,7 @@ import {
   listConversations,
   listConversationPreviews,
   loadHistory,
+  channelActivity,
   latestMessageMark,
   sandboxLinkAccess,
   settleHelpers,
@@ -80,6 +81,8 @@ import { existsSync, writeFileSync } from "node:fs";
 import {
   deleteMemoryFile,
   listMemory,
+  checkMemoryStatus,
+  inspectMemoryChanges, previewMemorySave, applyMemorySave, memorySaveOutcome,
   listMemoryHistory,
   readMemoryFile,
   readMemoryFileAt,
@@ -100,13 +103,14 @@ import {
   calendarAccess,
   deleteEvent,
   listOccurrences,
+  presenceCalendar,
   listSubscriptions,
   refreshSubscription,
   removeSubscription,
   saveEvent,
   setCalendarAccess,
 } from "./libs/calendar";
-import { listMutedChannels, setDiscordChannelListening } from "./libs/channel-chat-mode";
+import { listDiscordPlaces, listMutedChannels, setDiscordChannelListening, setDiscordPlaceMode } from "./libs/channel-chat-mode";
 import { applyLoginItem } from "./libs/login-item";
 import { checkForUpdatesNow, installUpdate, ReplyRunningError, updateReady } from "./libs/updater";
 import { cancelUpdateQuit, prepareUpdateQuit } from "./libs/quit";
@@ -129,6 +133,7 @@ import { checkPrograms, installSkill, listCatalog, listSkills, removeSkill } fro
 import {
   approvePairing,
   claimChannelBot,
+  removeUnassignedChannelBot,
   declinePairing,
   previewChannelBotReassign,
   reassignChannelBot,
@@ -136,7 +141,8 @@ import {
   setChannelAccess,
   setDiscordCompanionParticipation,
   setChannelChatMode,
-  listChannelAccounts,
+  listChannelAccountsForPage,
+  presenceChannelSummary,
   listChannelRoutes,
   listChannels,
   listPairings,
@@ -147,6 +153,7 @@ import {
 } from "./libs/channels";
 import { channelServiceStatus, recoverChannelService } from "./libs/channel-gateway";
 import { addSchedule, deleteSchedule, listScheduleRuns, listSchedules, runScheduleNow, setSchedulePaused, updateSchedule } from "./libs/schedules";
+import { listCloudScheduleRuns, listCloudSchedules } from "./libs/cloud-schedules";
 import { answerProviderSignIn, cancelAllProviderSignIns, cancelProviderSignIn, startProviderSignIn } from "./libs/provider-signin";
 import { describeError } from "./libs/transcript.js";
 import { validateEventFrame } from "./util.js";
@@ -231,11 +238,16 @@ const handlers: Handlers = {
   getAgent,
   restoreCompanionPrompt,
   updateAgent,
-  deleteAgent: async (agentId) => {
-    await deleteAgent(agentId);
+  deleteAgent: (async (agentId: string) => {
+    const outcome = await deleteAgent(agentId);
     forgetLook(agentId);
     looksChanged(getLooks());
-  },
+    // The contract says this answers nothing. A companion that was deleted but
+    // left folders behind answers with what to tell the person, so the window
+    // can finish the delete (close its settings, reload the list) and then say
+    // so — instead of being told the delete failed. An older window ignores it.
+    return outcome.notice ? { notice: outcome.notice } : undefined;
+  }) as Handlers["deleteAgent"],
   getLooks: () => getLooks(),
   setLookImage: (target, kind, dataUrl) => looksChanged(setLookImage(target, kind, dataUrl)),
   clearLookImage: (target, kind) => looksChanged(clearLookImage(target, kind)),
@@ -294,6 +306,8 @@ const handlers: Handlers = {
   getGptUsage: (refresh) => getGptUsage(refresh === true),
   useGptReset,
   listMemory,
+  checkMemoryStatus,
+  inspectMemoryChanges, previewMemorySave, applyMemorySave, memorySaveOutcome,
   readMemoryFile,
   writeMemoryFile,
   deleteMemoryFile,
@@ -304,6 +318,7 @@ const handlers: Handlers = {
   listConversations,
   listConversationPreviews,
   loadHistory,
+  channelActivity,
   latestMessageMark,
   renameConversation,
   archiveConversation,
@@ -401,10 +416,8 @@ const handlers: Handlers = {
   startImageSetup: (step, mode) => startImageSetup(step, mode),
   cancelImageSetup: (sessionId) => cancelImageSetup(sessionId),
   listCalendar: (fromMs, toMs) => listOccurrences(fromMs, toMs),
-  getPresenceCalendar: (agentId, fromMs, toMs) => {
-    const shared = calendarAccess().includes(agentId);
-    return { shared, occurrence: shared ? (listOccurrences(fromMs, toMs)[0] ?? null) : null };
-  },
+  getPresenceCalendar: (agentId, fromMs, toMs) => presenceCalendar(agentId, fromMs, toMs),
+  getPresenceChannels: async (agentId) => presenceChannelSummary(agentId, channelServiceStatus().revision),
   saveCalendarEvent: (input) => saveEvent(input, "person"),
   deleteCalendarEvent: (id) => deleteEvent(id),
   listCalendarSubscriptions: () => listSubscriptions(),
@@ -469,7 +482,9 @@ const handlers: Handlers = {
   getToolset,
   setToolset,
   listChannels,
-  listChannelAccounts,
+  listChannelAccounts: listChannelAccountsForPage,
+  listDiscordPlaces,
+  setDiscordPlaceMode,
   setupChannel,
   setChannelAccountRunning,
   removeChannelAccount,
@@ -480,6 +495,7 @@ const handlers: Handlers = {
   setDiscordCompanionParticipation,
   setChannelChatMode,
   claimChannelBot,
+  removeUnassignedChannelBot,
   previewChannelBotReassign,
   reassignChannelBot,
   resumeChannelBotMove,
@@ -488,6 +504,8 @@ const handlers: Handlers = {
   listChannelRoutes,
   removeChannelRoute,
   listSchedules,
+  listCloudSchedules,
+  listCloudScheduleRuns,
   // Hearthside: a schedule sends into its chat; never into a read-only history part.
   addSchedule: async (input) => { if (input.conversationId) await assertWritableConversation(input.conversationId); return addSchedule(input); },
   updateSchedule: async (id, input) => { if (input.conversationId) await assertWritableConversation(input.conversationId); return updateSchedule(id, input); },

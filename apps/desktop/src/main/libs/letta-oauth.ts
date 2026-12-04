@@ -39,9 +39,23 @@ export class LettaOAuthError extends Error {
    * answers that don't say why, which are worth retrying.
    */
   readonly permanent: boolean;
-  constructor(message: string, permanent = true) {
+  /**
+   * Set when the token endpoint turned a refresh down (400, 401 or 403)
+   * without saying why in OAuth's words. One such answer proves nothing (it
+   * may be a proxy or firewall in between), so it is not `permanent`; but a
+   * sign-in that Letta keeps answering this way is finished, and whoever
+   * retries counts them so the person is told instead of retrying for ever.
+   */
+  readonly unexplainedRefusal: boolean;
+  /** What the server said, without the "is having trouble… Retrying." around it. */
+  readonly detail: string;
+  // Plain fields, not constructor parameter properties: this file is also
+  // loaded by Node's type stripping (scripts/source-edition.test.mjs).
+  constructor(message: string, permanent = true, unexplainedRefusal = false, detail: string = message) {
     super(message);
     this.permanent = permanent;
+    this.unexplainedRefusal = unexplainedRefusal;
+    this.detail = detail;
   }
 }
 
@@ -118,6 +132,10 @@ type Fetch = typeof fetch;
  * the refresh token was revoked or has expired, or Letta no longer knows this app.
  */
 const DEAD_GRANT = new Set(["invalid_grant", "invalid_client", "unauthorized_client"]);
+/** The statuses a token endpoint uses to turn a credential down (RFC 6749 section 5.2 names 400 and 401; 403 is common). */
+const UNEXPLAINED_REFUSAL = new Set([400, 401, 403]);
+/** How long signing out waits for Letta to acknowledge the revocation before going on without it. */
+const REVOKE_LIMIT_MS = 10_000;
 
 async function requestTokens(body: Record<string, string>, fetchImpl: Fetch, retried: boolean): Promise<TokenResponse> {
   const response = await fetchImpl(LETTA_OAUTH_TOKEN_URL, {
@@ -135,7 +153,8 @@ async function requestTokens(body: Record<string, string>, fetchImpl: Fetch, ret
     const detail = result.error_description || result.error || `HTTP ${response.status}`;
     // A refresh is tried again by itself; a sign-in is not, so don't promise it.
     const passing = retried || response.status >= 500 || response.status === 408 || response.status === 429;
-    throw new LettaOAuthError(permanent || !passing ? detail : `Letta Cloud is having trouble (${detail}). ${retried ? "Retrying." : "Try again."}`, permanent);
+    const unexplained = retried && !permanent && UNEXPLAINED_REFUSAL.has(response.status);
+    throw new LettaOAuthError(permanent || !passing ? detail : `Letta Cloud is having trouble (${detail}). ${retried ? "Retrying." : "Try again."}`, permanent, unexplained, detail);
   }
   return result;
 }
@@ -186,11 +205,20 @@ export async function refreshCredential(
 }
 
 export async function revokeCredential(credential: LettaOAuthCredential, clientId: string, fetchImpl: Fetch = fetch): Promise<void> {
-  await fetchImpl(LETTA_OAUTH_REVOKE_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ token: credential.refreshToken, token_type_hint: "refresh_token", client_id: clientId }),
-  }).catch(() => undefined);
+  // Signing out waits for this. On a network that accepts the connection and
+  // then says nothing, it used to wait for minutes with the button spinning.
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(new Error("Letta did not answer in time.")), REVOKE_LIMIT_MS);
+  try {
+    await fetchImpl(LETTA_OAUTH_REVOKE_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: credential.refreshToken, token_type_hint: "refresh_token", client_id: clientId }),
+      signal: limit.signal,
+    }).catch(() => undefined);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function parseCredential(value: string): LettaOAuthCredential | null {

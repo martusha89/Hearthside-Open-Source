@@ -1,20 +1,20 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { modelLabel, relativeTime } from "../lib/format";
-import { describeCron } from "../lib/schedule-presets";
 import { useAppStore } from "../store";
-import type { CalendarOccurrence, ChannelAccount, ConversationPreview, MemoryCommit, PresenceCalendarSummary, Schedule } from "../types";
+import type { CalendarOccurrence, ConversationPreview, MemoryCommit, PresenceCalendarSummary, PresenceChannelSummary } from "../types";
 import { Avatar } from "./Avatar";
 import { CalendarIcon, ClockIcon, MemoryIcon, PlusIcon, SendIcon } from "./icons";
+import {
+  compactText as compact, createPresenceRequestGuard, createRefreshScheduler, presenceCalendarCopy, presenceChannelCopy,
+  presenceEventRefreshes, presencePreviewLine, presenceScheduleCopy, type PresenceSchedules, type RefreshScheduler,
+} from "./presence-state";
 
 const RECENT_LIMIT = 4;
 const CALENDAR_DAYS = 60;
-
-type ChannelFacts = { accounts: ChannelAccount[] };
-
-function compact(text: string, limit = 110): string {
-  const oneLine = text.replace(/\s+/g, " ").trim();
-  return oneLine.length > limit ? `${oneLine.slice(0, limit - 1).trimEnd()}…` : oneLine;
-}
+/** Focus and a visibility change arrive together; one refresh answers both. */
+const FOCUS_REFRESH_MS = 400;
+/** A turn ends with several events, and a busy chat with many: one preview read after they settle. */
+const EVENT_REFRESH_MS = 1_500;
 
 function ago(timestamp: number, now: number): string {
   const relative = relativeTime(timestamp, now);
@@ -61,15 +61,19 @@ function Territory({
 export function PresenceView() {
   const [now, setNow] = useState(() => Date.now());
   const [memoryRevision, setMemoryRevision] = useState(0);
+  // Two clocks, because they answer different questions. A conversation event
+  // changes what was said last, and nothing about schedules, the calendar or
+  // the bots; coming back to the window may have missed any of them.
+  const [previewRevision, setPreviewRevision] = useState(0);
+  const [domainRevision, setDomainRevision] = useState(0);
   const [previews, setPreviews] = useState<ConversationPreview[] | null | undefined>(null);
   const [memoryActivity, setMemoryActivity] = useState<MemoryCommit[] | null | undefined>(null);
-  const [schedules, setSchedules] = useState<Schedule[] | null | undefined>(null);
+  const [schedules, setSchedules] = useState<PresenceSchedules>(null);
   const [calendarSummary, setCalendarSummary] = useState<PresenceCalendarSummary | null | undefined>(null);
-  const [channelFacts, setChannelFacts] = useState<ChannelFacts | null | undefined>(null);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
+  const [channelFacts, setChannelFacts] = useState<PresenceChannelSummary | null | undefined>(null);
+  const requestGuard = useRef(createPresenceRequestGuard());
+  const previewRefresh = useRef<RefreshScheduler | null>(null);
+
   const agentId = useAppStore((state) => state.agentId);
   const agent = useAppStore((state) => state.agents.find((item) => item.id === state.agentId) ?? null);
   const look = useAppStore((state) => (state.agentId ? state.looks?.agents[state.agentId] : null));
@@ -87,63 +91,115 @@ export function PresenceView() {
   const openCalendar = useAppStore((state) => state.openCalendar);
   const openSchedules = useAppStore((state) => state.openSchedules);
   const openChannels = useAppStore((state) => state.openChannels);
+  // Nothing is read while disconnected: a failed read would replace what is on
+  // screen with "unavailable". Coming back to ready reads everything again.
+  const ready = connection?.status === "ready";
+
+  const conversationIds = useRef<ReadonlySet<string>>(new Set());
+  conversationIds.current = new Set(conversations.map((conversation) => conversation.id));
+
+  useEffect(() => {
+    const everything = createRefreshScheduler(() => {
+      setNow(Date.now());
+      setPreviewRevision((value) => value + 1);
+      setDomainRevision((value) => value + 1);
+    }, FOCUS_REFRESH_MS);
+    const latestMessages = createRefreshScheduler(() => {
+      setNow(Date.now());
+      setPreviewRevision((value) => value + 1);
+    }, EVENT_REFRESH_MS);
+    previewRefresh.current = latestMessages;
+    // Only a window someone can see: a hidden one is brought up to date when it is looked at again.
+    const visible = () => { if (document.visibilityState === "visible") everything.request(); };
+    const timer = window.setInterval(visible, 5 * 60_000);
+    window.addEventListener("focus", visible);
+    document.addEventListener("visibilitychange", visible);
+    const unsubscribe = window.bridge.onEvent((event) => {
+      if (event.type === "memory.updated") setMemoryRevision((value) => value + 1);
+      if (presenceEventRefreshes(event, agentId, conversationIds.current)) latestMessages.request();
+    });
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", visible);
+      document.removeEventListener("visibilitychange", visible);
+      unsubscribe();
+      everything.cancel();
+      latestMessages.cancel();
+      previewRefresh.current = null;
+    };
+  }, [agentId]);
 
   useEffect(() => {
     if (agentId && memory === null) void loadMemory();
   }, [agentId, memory, loadMemory]);
 
-  const recent = useMemo(
-    () => [...conversations].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, RECENT_LIMIT),
-    [conversations],
-  );
-  const recentKey = recent.map((conversation) => `${conversation.id}:${conversation.updatedAt}`).join("|");
+  const main = conversations.find((conversation) => conversation.main) ?? null;
+  const recent = useMemo(() => {
+    const ordered = [...conversations].sort((a, b) => b.updatedAt - a.updatedAt);
+    const original = ordered.find((conversation) => conversation.main);
+    return original
+      ? [original, ...ordered.filter((conversation) => conversation.id !== original.id)].slice(0, RECENT_LIMIT)
+      : ordered.slice(0, RECENT_LIMIT);
+  }, [conversations]);
+  // Which chats are listed, and when each last changed. A different list is read
+  // at once; a chat that merely moved on is read with the other events' refresh.
+  const recentIds = recent.map((conversation) => conversation.id).join("|");
+  const recentTimes = recent.map((conversation) => conversation.updatedAt).join("|");
+  const timesSeen = useRef(recentTimes);
+  useEffect(() => {
+    if (timesSeen.current === recentTimes) return;
+    timesSeen.current = recentTimes;
+    previewRefresh.current?.request();
+  }, [recentTimes]);
 
   useEffect(() => {
-    if (!agentId) return;
-    setPreviews(null);
-    setMemoryActivity(null);
-    setSchedules(null);
-    setCalendarSummary(null);
-    setChannelFacts(null);
-  }, [agentId]);
-
-  useEffect(() => window.bridge.onEvent((event) => {
-    if (event.type === "memory.updated") setMemoryRevision((value) => value + 1);
-  }), []);
-
-  useEffect(() => {
-    if (!agentId) return;
+    if (!agentId || !ready) return;
     let cancelled = false;
-    const ids = recent.map((conversation) => conversation.id);
+    const request = requestGuard.current.begin(agentId);
+    const ids = recentIds ? recentIds.split("|") : [];
     if (ids.length) {
+      // What is already shown stays until the new answer arrives.
       void window.bridge.listConversationPreviews(agentId, ids)
-        .then((items) => !cancelled && setPreviews(items))
-        .catch(() => !cancelled && setPreviews(undefined));
+        .then((items) => !cancelled && requestGuard.current.current(agentId, request) && setPreviews(items))
+        // A refresh that fails leaves the last good answer on screen.
+        .catch(() => !cancelled && requestGuard.current.current(agentId, request) && setPreviews((shown) => shown ?? undefined));
     } else {
       setPreviews([]);
     }
-    return () => {
-      cancelled = true;
-    };
-  }, [agentId, recentKey]);
+    return () => { cancelled = true; };
+  }, [agentId, ready, recentIds, previewRevision]);
 
   useEffect(() => {
-    if (!agentId) return;
+    if (!agentId || !ready) return;
     let cancelled = false;
     void window.bridge.listMemoryActivity(agentId, 3)
       .then((items) => !cancelled && setMemoryActivity([...items].sort((a, b) => b.timestamp - a.timestamp)))
       .catch(() => !cancelled && setMemoryActivity(undefined));
-    return () => {
-      cancelled = true;
-    };
-  }, [agentId, memoryRevision]);
+    return () => { cancelled = true; };
+  }, [agentId, ready, memoryRevision]);
 
   useEffect(() => {
-    if (!agentId) return;
+    if (!agentId || !ready) return;
     let cancelled = false;
-    void window.bridge.listSchedules(agentId)
-      .then((items) => !cancelled && setSchedules(items))
-      .catch(() => !cancelled && setSchedules(undefined));
+    void Promise.allSettled([
+      window.bridge.listSchedules(agentId),
+      connection?.backend === "cloud" ? window.bridge.listCloudSchedules(agentId) : Promise.resolve([]),
+    ]).then(([runtime, cloud]) => {
+      if (cancelled) return;
+      // Without the runtime's own list there is no summary to give. With it, a
+      // Letta Cloud read that failed is said to have failed, never counted as none.
+      if (runtime.status === "rejected") {
+        setSchedules(undefined);
+        return;
+      }
+      setSchedules({
+        items: [
+          ...runtime.value.map((schedule) => ({ ...schedule, origin: "runtime" as const })),
+          ...(cloud.status === "fulfilled" ? cloud.value.map((schedule) => ({ ...schedule, origin: "cloud" as const })) : []),
+        ],
+        cloudFailed: cloud.status === "rejected",
+      });
+    });
     const from = Date.now();
     if (connection?.backend === "remote") {
       setCalendarSummary({ shared: false, occurrence: null });
@@ -152,44 +208,31 @@ export function PresenceView() {
         .then((summary) => !cancelled && setCalendarSummary(summary))
         .catch(() => !cancelled && setCalendarSummary(undefined));
     }
-    return () => {
-      cancelled = true;
-    };
-  }, [agentId, connection?.backend]);
+    return () => { cancelled = true; };
+  }, [agentId, ready, connection?.backend, domainRevision]);
 
   useEffect(() => {
-    if (!agentId) return;
+    if (!agentId || !ready) return;
     let cancelled = false;
     if (connection?.backend === "remote") {
-      setChannelFacts({ accounts: [] });
+      setChannelFacts({ revision: channelService?.revision ?? 0, configured: 0, running: 0, problems: 0 });
     } else {
-      void Promise.all([
-        window.bridge.listChannelAccounts("telegram", agentId),
-        window.bridge.listChannelAccounts("discord", agentId),
-      ])
-        .then(([telegram, discord]) => !cancelled && setChannelFacts({ accounts: [...telegram, ...discord] }))
+      const requestedRevision = channelService?.revision ?? 0;
+      void window.bridge.getPresenceChannels(agentId)
+        .then((summary) => {
+          if (!cancelled && summary.revision >= requestedRevision) setChannelFacts(summary);
+        })
         .catch(() => !cancelled && setChannelFacts(undefined));
     }
-    return () => {
-      cancelled = true;
-    };
-  }, [agentId, connection?.backend, channelService?.revision]);
+    return () => { cancelled = true; };
+  }, [agentId, ready, connection?.backend, channelService?.revision, domainRevision]);
 
   const previewOf = useMemo(() => new Map((previews ?? []).map((preview) => [preview.conversationId, preview])), [previews]);
 
-  if (!agentId || !agent) {
-    return (
-      <main className="flex min-w-0 flex-1 items-center justify-center bg-surface px-8 text-center">
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.2em] text-muted">Presence</p>
-          <h1 className="mt-3 text-3xl font-semibold text-ink-900">No companion is selected.</h1>
-        </div>
-      </main>
-    );
-  }
+  // No companion: App shows the chat view's own screens instead (see showsPresence).
+  if (!agentId || !agent) return null;
 
   const agentName = agent.name;
-  const main = conversations.find((conversation) => conversation.main) ?? null;
   const remotelyActive = new Set(connection?.activeRemoteConversationIds ?? []);
   const running = conversations.filter((conversation) => chats[conversation.id]?.running || remotelyActive.has(conversation.id)).length;
   const waiting = conversations.filter((conversation) => (chats[conversation.id]?.approvals.length ?? 0) > 0 || unread[conversation.id] === "waiting").length;
@@ -207,52 +250,18 @@ export function PresenceView() {
             ? `${memory?.files.length ?? 0} memory files. Recent activity is unavailable.`
             : `${memory?.files.length ?? 0} memory files. No recorded changes yet.`;
 
-  const ownedAccounts = (channelFacts?.accounts ?? []).filter((account) => account.mine || account.ownerAgentId === agentId);
-  const configuredAccounts = ownedAccounts.filter((account) => account.configured);
-  const runningAccounts = configuredAccounts.filter((account) => account.here && account.enabled && account.running && !account.conflict && !account.unfinishedMove);
-  const channelProblems = configuredAccounts.filter((account) => account.conflict || account.unfinishedMove || (account.here && account.enabled && !account.running));
   const channelConversations = conversations.filter((conversation) => Boolean(conversation.channel)).length;
-  const reachDetail = connection?.backend === "remote"
-    ? "Channels are managed on your server."
-    : channelService?.state === "failed" || channelService?.state === "blocked"
-    ? "One or more channels need attention."
-    : channelFacts === null
-      ? "Checking connected channels…"
-      : channelFacts === undefined
-        ? "Channel details are temporarily unavailable."
-        : channelProblems.length
-          ? `${channelProblems.length} ${channelProblems.length === 1 ? "bot needs" : "bots need"} attention.`
-          : runningAccounts.length
-            ? `${runningAccounts.length} running ${runningAccounts.length === 1 ? "bot" : "bots"}${channelConversations ? ` · ${channelConversations} channel ${channelConversations === 1 ? "chat" : "chats"} visible` : ""}.`
-            : configuredAccounts.length
-              ? `${configuredAccounts.length} connected ${configuredAccounts.length === 1 ? "bot" : "bots"}; none running here.`
-              : channelConversations
-                ? `${channelConversations} channel-linked ${channelConversations === 1 ? "chat is" : "chats are"} visible; no companion-owned bot is configured here.`
-                : "No companion-owned channels are configured here.";
+  const reachDetail = presenceChannelCopy({
+    remote: connection?.backend === "remote",
+    summary: channelFacts,
+    serviceState: channelService?.state,
+    channelConversations,
+  });
 
-  const active = schedules ? schedules.filter((schedule) => schedule.status === "active") : [];
-  const scheduleDetail = schedules === null
-    ? "Checking schedules…"
-    : schedules === undefined
-      ? "Schedule summary is temporarily unavailable."
-      : active.length === 1
-        ? `${active[0]!.name} · ${describeCron(active[0]!.cron, active[0]!.recurring, active[0]!.scheduledFor)}`
-        : active.length > 1
-          ? `${active.length} active schedules · ${compact(active.map((schedule) => schedule.name).join(", "), 72)}`
-          : "No active schedules.";
+  const scheduleDetail = presenceScheduleCopy(schedules, connection?.backend === "remote" ? "server" : "this computer");
 
   const nextCalendar = calendarSummary?.occurrence ?? null;
-  const calendarDetail = connection?.backend === "remote"
-    ? "Hearthside's calendar tools are unavailable on remote chats."
-    : calendarSummary === null
-    ? "Checking shared time…"
-    : calendarSummary === undefined
-      ? "Calendar summary is temporarily unavailable."
-      : !calendarSummary.shared
-        ? `Calendar is not shared with ${agentName}.`
-        : nextCalendar
-          ? `${nextCalendar.title} · ${calendarMoment(nextCalendar)}`
-          : `Shared with ${agentName} · nothing in the next ${CALENDAR_DAYS} days.`;
+  const calendarDetail = presenceCalendarCopy(agentName, connection?.backend === "remote", calendarSummary, nextCalendar ? calendarMoment(nextCalendar) : undefined);
 
   const connectionText = connection?.status === "ready"
     ? connection.backend === "local" ? "Here on this computer" : connection.backend === "cloud" ? "Here through Letta Cloud" : "Here through your server"
@@ -305,10 +314,8 @@ export function PresenceView() {
         <div className="mt-8 grid gap-8 lg:grid-cols-[minmax(0,1.3fr)_minmax(18rem,0.7fr)]">
           <section>
             <div className="mb-3 px-1">
-              <div>
-                <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted">Conversations</p>
-                <h2 className="mt-1 text-xl font-semibold text-ink-900">Recent chats</h2>
-              </div>
+              <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-muted">Conversations</p>
+              <h2 className="mt-1 text-xl font-semibold text-ink-900">Recent chats</h2>
             </div>
             <div className="overflow-hidden rounded-[1.4rem] border border-border bg-surface-secondary shadow-soft">
               {recent.length === 0 ? (
@@ -332,7 +339,7 @@ export function PresenceView() {
                     <span className="min-w-0 flex-1">
                       <strong className="block truncate text-sm font-medium text-ink-900">{conversation.title || "New conversation"}</strong>
                       <span className="mt-0.5 block truncate text-xs text-muted">
-                        {preview ? `${preview.kind === "user" ? "You" : agentName}: ${preview.text}` : previews === null ? "Reading the latest message…" : fallback}
+                        {preview ? presencePreviewLine(preview, agentName, conversation.channel) : previews === null ? "Reading the latest message…" : fallback}
                       </span>
                     </span>
                     <span className="shrink-0 text-xs text-muted">{attention}</span>

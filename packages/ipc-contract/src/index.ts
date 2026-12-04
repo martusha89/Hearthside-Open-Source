@@ -275,6 +275,11 @@ export const requestSchemas = {
       .strict(),
   ]),
   listMemory: z.tuple([id]),
+  checkMemoryStatus: z.tuple([id]),
+  inspectMemoryChanges: z.tuple([id]),
+  previewMemorySave: z.tuple([id, z.string().uuid(), z.array(memoryPath).min(1).max(8)]),
+  applyMemorySave: z.tuple([id, z.string().uuid()]),
+  memorySaveOutcome: z.tuple([id, z.string().uuid()]),
   readMemoryFile: z.tuple([id, memoryPath]),
   writeMemoryFile: z.tuple([id, memoryPath, z.string().max(1_000_000), z.string().max(1_000_000).nullish()]),
   deleteMemoryFile: z.tuple([id, memoryPath]),
@@ -318,6 +323,7 @@ export const requestSchemas = {
   cancelImageSetup: z.tuple([id]),
   listCalendar: z.tuple([z.number().int(), z.number().int()]),
   getPresenceCalendar: z.tuple([id, z.number().int(), z.number().int()]).refine(([, from, to]) => to > from && to - from <= 90 * 86_400_000, "Choose a future window no longer than 90 days."),
+  getPresenceChannels: z.tuple([id]),
   saveCalendarEvent: z.tuple([
     z
       .object({
@@ -386,6 +392,9 @@ export const requestSchemas = {
   listMutedChannels: z.tuple([id, id]),
   removeChannelAccount: z.tuple([id, id, id]),
   claimChannelBot: z.tuple([id, id, id]),
+  listDiscordPlaces: z.tuple([id, id]),
+  setDiscordPlaceMode: z.tuple([id, z.enum(["server", "channel"]), id, z.enum(["standard", "acceptEdits", "unrestricted"]).nullable(), id]),
+  removeUnassignedChannelBot: z.tuple([id, id]),
   previewChannelBotReassign: z.tuple([id, id, id]),
   // Hearthside: a move carries the owner and connection the person was SHOWN,
   // so the main process can refuse a confirmation that is no longer about the
@@ -397,8 +406,11 @@ export const requestSchemas = {
   // one bot must not be approved against a guess.
   approvePairing: z.tuple([z.object({ channelId: id, accountId: id, code: text(100).min(1), agentId: id }).strict()]),
   listChannelRoutes: z.tuple([id]),
+  channelActivity: z.tuple([id]),
   removeChannelRoute: z.tuple([id, id, text(300).min(1), id]),
   listSchedules: z.tuple([id]),
+  listCloudSchedules: z.tuple([id]),
+  listCloudScheduleRuns: z.tuple([id, id]),
   addSchedule: z.tuple([scheduleInput]),
   updateSchedule: z.tuple([id, scheduleInput.partial()]),
   setSchedulePaused: z.tuple([id, z.boolean()]),

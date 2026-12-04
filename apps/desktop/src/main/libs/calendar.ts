@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } fro
 import { join } from "node:path";
 import { app, Notification } from "electron";
 import type { AnyAgentTool } from "@letta-ai/letta-agent-sdk";
-import type { CalendarEvent, CalendarEventInput, CalendarOccurrence, CalendarSubscription } from "@hearthside/ipc-contract";
+import type { CalendarEvent, CalendarEventInput, CalendarOccurrence, CalendarSubscription, PresenceCalendarSummary } from "@hearthside/ipc-contract";
 import { DownloadTooBig, readCapped, safeFetch } from "./safe-fetch";
 import { openSecret, sealSecret } from "./settings";
 
@@ -222,6 +222,21 @@ export function listOccurrences(fromMs: number, toMs: number): CalendarOccurrenc
       return to > fromMs && from < toMs;
     })
     .sort((a, b) => bounds(a.start, a.end, a.allDay).from - bounds(b.start, b.end, b.allDay).from);
+}
+
+/** The Presence view never receives calendar details before companion access is checked. */
+export function presenceCalendar(agentId: string, fromMs: number, toMs: number): PresenceCalendarSummary {
+  const shared = calendarAccess().includes(agentId);
+  if (!shared) return { shared: false, occurrence: null };
+  const occurrences = listOccurrences(fromMs, toMs);
+  const current = occurrences
+    .filter((item) => {
+      const span = bounds(item.start, item.end, item.allDay);
+      return span.from <= fromMs && span.to > fromMs;
+    })
+    .sort((a, b) => bounds(b.start, b.end, b.allDay).from - bounds(a.start, a.end, a.allDay).from);
+  const occurrence = current[0] ?? occurrences.find((item) => bounds(item.start, item.end, item.allDay).from > fromMs) ?? null;
+  return { shared: true, occurrence };
 }
 
 // --- Subscriptions (read-only iCal links) --------------------------------------------------
@@ -463,6 +478,10 @@ export function startCalendar(options: { sendToAgent: (agentId: string, text: st
         void refreshAllSubscriptions().catch(() => undefined);
       }
       await deliverDue();
+    } catch (error) {
+      // A calendar file that can't be read or written must not become an
+      // unhandled rejection in the main process; the next pass tries again.
+      console.warn(`[calendar] reminders couldn't be checked: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       ticking = false;
     }
@@ -474,7 +493,7 @@ export function startCalendar(options: { sendToAgent: (agentId: string, text: st
 
 /** Run now (e.g. after the computer wakes up). */
 export function checkRemindersNow(): void {
-  void deliverDue();
+  void deliverDue().catch((error: unknown) => console.warn(`[calendar] reminders couldn't be checked: ${error instanceof Error ? error.message : String(error)}`));
 }
 
 
@@ -489,6 +508,7 @@ export function deliverDue(now?: number): Promise<void> {
 /** For tests: who receives agent reminders. */
 export function setReminderSenderForTests(send: ((agentId: string, text: string) => Promise<void>) | null): void {
   sendToAgent = send;
+  agentTries.clear();
 }
 
 /**
@@ -505,6 +525,19 @@ export function reminderWhen(occurrence: Pick<CalendarOccurrence, "start" | "all
   return today ? time : `${day}, ${time}`;
 }
 
+/**
+ * Telling the companion can fail after the message has in fact gone (the send
+ * times out, the runtime restarts mid-answer). Retried on every 30-second pass
+ * for as long as the reminder stayed due, the companion could be told the same
+ * thing dozens of times, and a reminder given late because its time had passed
+ * when the event was saved stays due until the event ends: all day, for an
+ * all-day event. So: at most AGENT_TRIES sends per reminder, the next pass
+ * first (a runtime that was only restarting), then further apart.
+ */
+const AGENT_TRIES = 4;
+const AGENT_RETRY_GAPS_MS = [0, 2 * 60_000, 5 * 60_000];
+const agentTries = new Map<string, { count: number; nextAt: number }>();
+
 async function deliverDueOnce(now: number): Promise<void> {
   const { due, missed, keys } = dueReminders(now);
   if (keys.length === 0) return;
@@ -519,14 +552,31 @@ async function deliverDueOnce(now: number): Promise<void> {
       new Notification({ title: `${delivery.late ? "Late reminder: " : ""}${occurrence.title}`, body: [when, occurrence.location].filter(Boolean).join(" · ") }).show();
     }
     if (occurrence.remindAgentId && access.has(occurrence.remindAgentId) && sendToAgent) {
+      const tries = agentTries.get(delivery.key);
+      // Waiting out the gap after an earlier failure: still to be told, but not on this pass.
+      if (tries && now < tries.nextAt) {
+        retry.add(delivery.key);
+        continue;
+      }
       try {
         await sendToAgent(occurrence.remindAgentId, reminderNote(delivery, occurrence.remindAgentId));
+        agentTries.delete(delivery.key);
       } catch (error) {
-        console.warn(`[calendar] couldn't tell the agent about "${occurrence.title}" (will try again while it's due): ${String(error)}`);
-        retry.add(delivery.key);
+        const count = (tries?.count ?? 0) + 1;
+        if (count >= AGENT_TRIES) {
+          agentTries.delete(delivery.key);
+          console.warn(`[calendar] couldn't tell the agent about "${occurrence.title}" after ${count} tries; not trying again: ${String(error)}`);
+        } else {
+          agentTries.set(delivery.key, { count, nextAt: now + AGENT_RETRY_GAPS_MS[count - 1]! });
+          console.warn(`[calendar] couldn't tell the agent about "${occurrence.title}" (will try again while it's due): ${String(error)}`);
+          retry.add(delivery.key);
+        }
       }
     }
   }
+  // A reminder that is no longer due has nothing left to retry.
+  const stillDue = new Set(due.map((delivery) => delivery.key));
+  for (const key of agentTries.keys()) if (!stillDue.has(key)) agentTries.delete(key);
   // Too late to retry: the reminder was shown on the desktop already, so it isn't "missed".
   const missedNow = missed.filter((occurrence) => !notified[`${reminderKey(occurrence)}#shown`]);
   if (missedNow.length > 0 && Notification.isSupported()) {

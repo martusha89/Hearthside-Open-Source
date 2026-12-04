@@ -19,6 +19,31 @@ export function busyFromStatus(status: { state?: unknown; active_run_ids?: unkno
 }
 
 /**
+ * Nothing is replying in this chat, but commands the companion left running in
+ * the background (a server, a watcher) are still alive in Letta's sandbox. Letta
+ * reports that as ACTIVE_UNATTRIBUTED for as long as they live, which can be
+ * hours, and holding a message for it held the chat for good (30 Nov: a
+ * "thank you" waited behind two background commands while Letta's own app showed
+ * the reply finished).
+ *
+ * Every field has to say so itself: no run, no agent loop, nothing queued or
+ * about to arrive, no listener, no subagent or workflow, and at least one
+ * background command or monitor. A status that merely leaves these out is not
+ * this, and stays held like any other unattributed work.
+ */
+export function onlyBackgroundWork(status: Record<string, unknown> | undefined | null): boolean {
+  if (!status || status.state !== "ACTIVE_UNATTRIBUTED") return false;
+  if (status.active_harness !== null || status.loop_state !== null) return false;
+  if (!Array.isArray(status.active_run_ids) || status.active_run_ids.length !== 0) return false;
+  if (!Array.isArray(status.queue) || status.queue.length !== 0) return false;
+  if (status.has_conflicting_listeners !== false || status.has_active_background_subagents !== false) return false;
+  if (status.pending_task_notification_count !== 0 || status.active_subagent_count !== 0 || status.active_workflow_count !== 0) return false;
+  const count = (value: unknown) => (typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : Number.NaN);
+  const commands = count(status.active_bash_count), monitors = count(status.active_monitor_count);
+  return !Number.isNaN(commands) && !Number.isNaN(monitors) && commands + monitors > 0;
+}
+
+/**
  * Hearthside: errors that mean another app worked in this chat at the same time,
  * said plainly. The other app carries on; the open chat shows what it does.
  */

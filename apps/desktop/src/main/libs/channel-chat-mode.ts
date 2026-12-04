@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ChannelChatMode } from "@hearthside/ipc-contract";
+import type { ChannelChatMode, DiscordPlaceMode, DiscordPlaces } from "@hearthside/ipc-contract";
 import { gatewayRequest as request } from "./channel-gateway";
 import { resolveRuntimeHome } from "../runtime/paths";
 import {
@@ -408,6 +408,78 @@ export function setDiscordChannelListening(accountId: string, chatId: string, on
  * companion's bot is shown as that — on someone else's bot — rather than as a
  * chat known to be listening. See docs/AGENT-OWNED-BOTS.md.
  */
+// --- A permission mode per server and per channel ----------------------------
+//
+// Stored in the connector's own account record as `hearthside_places`, beside
+// the bot's own mode, and read by the connector when a message arrives (see
+// scripts/discord-places.mjs). Hearthside keeps no copy: what is shown is what
+// the connector holds, and a change is written straight to it.
+
+type StoredPlaces = { version: 1; servers?: Record<string, { mode?: DiscordPlaceMode }>; channels?: Record<string, { mode?: DiscordPlaceMode }> };
+const PLACE_MODES: DiscordPlaceMode[] = ["standard", "acceptEdits", "unrestricted"];
+const placeId = (value: string) => /^[1-9]\d{4,24}$/.test(value);
+
+/** What the connector holds, or an empty set when it holds nothing usable. */
+function storedPlaces(value: unknown): StoredPlaces {
+  const empty: StoredPlaces = { version: 1, servers: {}, channels: {} };
+  if (!value || typeof value !== "object" || Array.isArray(value) || (value as Wire).version !== 1) return empty;
+  const group = (input: unknown) => {
+    const out: Record<string, { mode?: DiscordPlaceMode }> = {};
+    if (!input || typeof input !== "object" || Array.isArray(input)) return out;
+    for (const [id, entry] of Object.entries(input as Wire)) {
+      const chosen = (entry as Wire | null)?.mode;
+      if (placeId(id) && PLACE_MODES.includes(chosen as DiscordPlaceMode)) out[id] = { mode: chosen as DiscordPlaceMode };
+    }
+    return out;
+  };
+  return { version: 1, servers: group((value as Wire).servers), channels: group((value as Wire).channels) };
+}
+
+async function readPlaces(accountId: string): Promise<{ places: StoredPlaces; botMode: DiscordPlaceMode }> {
+  const reply = await request<{ config?: { config?: Wire } }>("channel_get_config", { channel_id: "discord", account_id: accountId });
+  const config = reply.config?.config;
+  if (!config) throw new Error("Discord account config is unavailable");
+  const own = config.default_permission_mode;
+  return { places: storedPlaces(config.hearthside_places), botMode: PLACE_MODES.includes(own as DiscordPlaceMode) ? own as DiscordPlaceMode : "standard" };
+}
+
+/** This bot's servers and channels, each with the mode set for it (null: follows the level above). */
+export async function listDiscordPlaces(accountId: string, agentId: string): Promise<DiscordPlaces> {
+  assertBotOwnedBy(accountId, agentId, "have its servers listed");
+  const [{ places, botMode }, channels] = await Promise.all([readPlaces(accountId), serverChannels(accountId)]);
+  const servers = new Map<string, DiscordPlaces["servers"][number]>();
+  for (const channel of channels) {
+    let server = servers.get(channel.serverId);
+    if (!server) {
+      server = { id: channel.serverId, name: channel.serverName, mode: places.servers?.[channel.serverId]?.mode ?? null, channels: [] };
+      servers.set(channel.serverId, server);
+    }
+    // Forum and media parents gate their threads but are not somewhere to talk.
+    if (TALKABLE.has(channel.type)) server.channels.push({ id: channel.id, name: channel.name, mode: places.channels?.[channel.id]?.mode ?? null });
+  }
+  return { botMode, servers: [...servers.values()].sort((left, right) => left.name.localeCompare(right.name)) };
+}
+
+/** Set, or with `null` clear, the mode for one server or one channel of this bot. */
+export function setDiscordPlaceMode(accountId: string, kind: "server" | "channel", id: string, mode: DiscordPlaceMode | null, agentId: string): Promise<void> {
+  assertBotOwnedBy(accountId, agentId, "have its permissions changed");
+  if (!placeId(id)) throw new Error("That isn't a Discord server or channel.");
+  if (mode !== null && !PLACE_MODES.includes(mode)) throw new Error("That isn't a permission mode.");
+  return withBot(accountId, async () => {
+    assertBotOwnedBy(accountId, agentId, "have its permissions changed");
+    const { places } = await readPlaces(accountId);
+    const group = { ...(kind === "server" ? places.servers : places.channels) };
+    if (mode === null) delete group[id]; else group[id] = { mode };
+    const next: StoredPlaces = { version: 1, servers: kind === "server" ? group : places.servers ?? {}, channels: kind === "channel" ? group : places.channels ?? {} };
+    await request("channel_account_update", { channel_id: "discord", account_id: accountId, patch: { config: { hearthside_places: next } } });
+    // Read back: the connector drops a value it does not accept, and saying
+    // "saved" over a setting that isn't there is how a mode quietly stays wide.
+    const saved = (await readPlaces(accountId)).places;
+    const stored = (kind === "server" ? saved.servers : saved.channels)?.[id]?.mode ?? null;
+    if (stored !== mode) throw new Error("Letta didn't keep that setting. Nothing was changed.");
+  });
+}
+
 export async function listMutedChannels(accountId: string, agentId: string): Promise<Array<{ accountId: string; chatId: string; label: string | null }>> {
   const record = channelBot(accountId);
   if (!agentId || record?.agentId !== agentId || record.connection !== connectionKey() || record.transfer) return [];

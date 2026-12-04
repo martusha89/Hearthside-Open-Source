@@ -8,11 +8,12 @@ import type { ConnectedMcpServer, McpServerConfig, McpToolDefinition } from "@le
 import type { Connector, ConnectorImport, ConnectorInput, ConnectorTool, ConnectorVoice } from "@hearthside/ipc-contract";
 import { cloudAuth } from "./cloud-providers";
 import { discoverAuth, isBrowserUrl, type ServerAuth, signInWithClientId } from "./mcp-signin";
-import { directNpx } from "./npx-runner";
+import { cancelNpxInstalls, directNpx } from "./npx-runner";
 import { readLocalMedia } from "./local-media";
 import { hostIsOrUnder, readCapped, safeFetch } from "./safe-fetch";
 import {
   type ConnectorOAuth,
+  type ConnectorSecretField,
   getConnectionConfig,
   getSettings,
   getConnectorOAuthValue,
@@ -95,8 +96,95 @@ async function clientConfig(stored: StoredConnector, token: string | null): Prom
 
 type Live = { server: ConnectedMcpServer; signature: string; idleTimer: NodeJS.Timeout | null };
 const live = new Map<string, Live>();
-const connecting = new Map<string, Promise<ConnectedMcpServer>>();
+type ConnectionAttempt = { controller: AbortController; done: Promise<void> };
+const connecting = new Map<string, { attempt: ConnectionAttempt; result: Promise<ConnectedMcpServer> }>();
+const attempts = new Set<ConnectionAttempt>();
+const closingTransports = new Map<ConnectedMcpServer, Promise<void>>();
+let closingForQuit = false;
 const IDLE_MS = 10 * 60_000;
+
+function assertConnectorOpen(): void {
+  if (closingForQuit) throw new Error("Hearthside is closing.");
+}
+
+/** Register before preparation can yield, and retain ownership through cleanup. */
+function ownedAttempt<T>(run: (signal: AbortSignal) => Promise<T>): { attempt: ConnectionAttempt; result: Promise<T> } {
+  assertConnectorOpen();
+  const controller = new AbortController();
+  const attempt: ConnectionAttempt = { controller, done: Promise.resolve() };
+  attempts.add(attempt);
+  const result = Promise.resolve().then(() => {
+    controller.signal.throwIfAborted();
+    return run(controller.signal);
+  });
+  attempt.done = result.then(() => undefined, () => undefined).finally(() => attempts.delete(attempt));
+  return { attempt, result };
+}
+
+/** How long one connector is given to close before Hearthside carries on without it. */
+const CLOSE_WAIT_MS = 7_000;
+/** How long quitting waits for every connector together; inside shutdown's own ten seconds. */
+const QUIT_WAIT_MS = 8_000;
+
+/** True when `work` settled (either way) within `ms`; false when the time ran out first. */
+async function settledWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work.then(() => true, () => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** `work`, unless `signal` aborts first: then this stops waiting and `work` carries on by itself. */
+function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    work.catch(() => undefined);
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+/**
+ * Close one connection. This always settles, and within CLOSE_WAIT_MS: a
+ * server that never finishes closing (a process whose child kept its pipe
+ * open) or whose close fails is logged and let go. Left waiting, or kept as a
+ * failure, a single such connector made every later quit and "Restart to
+ * update" fail for the rest of the session, and held up reconnecting it.
+ */
+function closeTransport(server: ConnectedMcpServer): Promise<void> {
+  const existing = closingTransports.get(server);
+  if (existing) return existing;
+  const name = typeof server.name === "string" ? server.name : "a connector";
+  let failure: unknown;
+  const closing = Promise.resolve().then(() => server.close()).catch((error: unknown) => { failure = error ?? new Error("unknown"); });
+  const work = settledWithin(closing, CLOSE_WAIT_MS).then((settled) => {
+    if (!settled) console.warn(`[connectors] ${name}: didn't finish closing within ${CLOSE_WAIT_MS / 1000} seconds; carrying on without waiting for it`);
+    else if (failure !== undefined) console.warn(`[connectors] ${name}: closing it failed (${failure instanceof Error ? failure.message : String(failure)}); carrying on`);
+    closingTransports.delete(server);
+  });
+  closingTransports.set(server, work);
+  return work;
+}
+
+export function closeConnectorsForQuit(): Promise<void> {
+  closingForQuit = true;
+  return closeAllConnectors();
+}
+
+export function reopenConnectorsAfterFailedQuit(): void {
+  closingForQuit = false;
+}
 
 function signatureOf(config: McpServerConfig): string {
   return createHash("sha256").update(JSON.stringify(config)).digest("hex");
@@ -112,11 +200,30 @@ export async function dropConnection(id: string): Promise<void> {
   const entry = live.get(id);
   live.delete(id);
   if (entry?.idleTimer) clearTimeout(entry.idleTimer);
-  await entry?.server.close().catch(() => undefined);
+  if (entry) await closeTransport(entry.server);
 }
 
+/**
+ * Stop every connection and every connection being started. It waits for
+ * them, but never past QUIT_WAIT_MS and never fails: what could not be
+ * confirmed in time is named in the log and shutdown goes on, as it did
+ * before connector cleanup was awaited at all.
+ */
 export async function closeAllConnectors(): Promise<void> {
-  await Promise.all([...live.keys()].map((id) => dropConnection(id)));
+  const pending = [...attempts];
+  for (const attempt of pending) attempt.controller.abort(new Error("Hearthside is closing."));
+  const work = Promise.all([
+    ...[...live.keys()].map((id) => dropConnection(id)),
+    // A package being installed for a connector runs as a process of ours; it
+    // is stopped rather than left to finish under an app that has quit.
+    cancelNpxInstalls(),
+    // The MCP client awaits client.close() before rejecting an aborted connect.
+    // Late successes also close before their owned attempt settles.
+    ...pending.map((attempt) => attempt.done),
+  ]).then(() => Promise.all([...closingTransports.values()]));
+  if (await settledWithin(work, QUIT_WAIT_MS)) return;
+  const starting = pending.filter((attempt) => attempts.has(attempt)).length;
+  console.warn(`[connectors] shutdown went on without confirming ${starting} connector start(s) and ${closingTransports.size} connector close(s) within ${QUIT_WAIT_MS / 1000} seconds`);
 }
 
 /**
@@ -130,49 +237,71 @@ export async function closeAllConnectors(): Promise<void> {
  */
 const DISCARD_STDERR = "ignore" as unknown as "pipe";
 
-async function connection(stored: StoredConnector): Promise<ConnectedMcpServer> {
-  const token = await freshToken(stored).catch(() => stored.oauth?.accessToken ?? null);
-  let config: McpServerConfig;
+async function connectOwned(config: McpServerConfig, signal: AbortSignal): Promise<ConnectedMcpServer> {
+  const { connectMcpServer } = await import("@letta-ai/letta-code/mcp-client");
+  signal.throwIfAborted();
+  // This signal remains attached to web requests; never time out a live server.
+  const limit = new AbortController();
+  const combined = AbortSignal.any([signal, limit.signal]);
+  const timer = setTimeout(() => limit.abort(new Error("It didn't answer within a minute.")), 60_000);
   try {
-    config = await clientConfig(stored, token);
-  } catch (error) {
-    throw new Error(friendlyConnectorError(error, stored));
+    const server = await connectMcpServer(config, {
+      clientInfo: { name: "Hearthside", version: app.getVersion() },
+      stderr: DISCARD_STDERR,
+      signal: combined,
+    });
+    if (combined.aborted) {
+      await closeTransport(server);
+      combined.throwIfAborted();
+    }
+    return server;
+  } finally {
+    clearTimeout(timer);
   }
-  const signature = signatureOf(config);
-  const existing = live.get(stored.id);
-  if (existing && existing.signature === signature) {
-    touch(stored.id, existing);
-    return existing.server;
-  }
-  if (existing) await dropConnection(stored.id);
+}
+
+async function connection(stored: StoredConnector): Promise<ConnectedMcpServer> {
+  assertConnectorOpen();
   const pending = connecting.get(stored.id);
-  if (pending) return pending;
-  const attempt = (async () => {
-    const { connectMcpServer } = await import("@letta-ai/letta-code/mcp-client");
-    // The connect signal stays attached to every later web request on this
-    // connection, so it must only limit connecting, then never fire.
-    const limit = new AbortController();
-    const timer = setTimeout(() => limit.abort(new Error("It didn't answer within a minute.")), 60_000);
+  if (pending && !pending.attempt.controller.signal.aborted) return pending.result;
+  const owned = ownedAttempt(async (signal) => {
     try {
-      const server = await connectMcpServer(config, {
-        clientInfo: { name: "Hearthside", version: app.getVersion() },
-        stderr: DISCARD_STDERR,
-        signal: limit.signal,
-      });
-      clearTimeout(timer);
+      // Renewing a sign-in and installing a package don't stop when asked to.
+      // On quit this attempt stops waiting for them (the renewal still saves
+      // its answer; the install is stopped by closeAllConnectors), and never
+      // goes on to start the connector.
+      const token = await unlessAborted(freshToken(stored).catch(() => stored.oauth?.accessToken ?? null), signal);
+      signal.throwIfAborted();
+      const config = await unlessAborted(clientConfig(stored, token), signal);
+      signal.throwIfAborted();
+      const signature = signatureOf(config);
+      const existing = live.get(stored.id);
+      if (existing && existing.signature === signature) {
+        touch(stored.id, existing);
+        return existing.server;
+      }
+      if (existing) await dropConnection(stored.id);
+      signal.throwIfAborted();
+      const server = await connectOwned(config, signal);
+      // Quit may start in the continuation between connectOwned and publication.
+      if (signal.aborted) {
+        await closeTransport(server);
+        signal.throwIfAborted();
+      }
       const entry: Live = { server, signature, idleTimer: null };
       live.set(stored.id, entry);
       touch(stored.id, entry);
       return server;
     } catch (error) {
       throw new Error(friendlyConnectorError(error, stored));
-    } finally {
-      clearTimeout(timer);
-      connecting.delete(stored.id);
     }
-  })();
-  connecting.set(stored.id, attempt);
-  return attempt;
+  });
+  connecting.set(stored.id, owned);
+  try {
+    return await owned.result;
+  } finally {
+    if (connecting.get(stored.id) === owned) connecting.delete(stored.id);
+  }
 }
 
 // --- Choosing tools -----------------------------------------------------------------
@@ -1095,29 +1224,33 @@ export function saveConnector(input: ConnectorInput): Connector {
   const all = loadConnectors();
   const existing = input.id ? all.find((connector) => connector.id === input.id) : undefined;
   const next = buildStored(input, existing);
-  saveConnectors([...all.filter((connector) => connector.id !== next.id), next]);
+  // A keys or headers box that was filled in or emptied says what the field is
+  // now; one that was left alone (not sent) keeps what is saved.
+  const stated: ConnectorSecretField[] = [...(input.envText !== undefined ? ["env" as const] : []), ...(input.headersText !== undefined ? ["headers" as const] : [])];
+  saveConnectors([...all.filter((connector) => connector.id !== next.id), next], { [next.id]: stated });
   return toConnector(next);
 }
 
 /** Connect to a connector that isn't saved yet, list its tools, and disconnect. */
 export async function testConnectorInput(input: ConnectorInput): Promise<ConnectorTool[]> {
+  assertConnectorOpen();
   const draft = buildStored({ ...input, id: undefined }, undefined);
-  const { connectMcpServer } = await import("@letta-ai/letta-code/mcp-client");
-  let server;
-  try {
-    server = await connectMcpServer(await clientConfig(draft, null), {
-      clientInfo: { name: "Hearthside", version: app.getVersion() },
-      stderr: DISCARD_STDERR,
-      signal: AbortSignal.timeout(60_000),
-    });
-  } catch (error) {
-    throw new Error(friendlyConnectorError(error, draft));
-  }
-  try {
-    return server.tools.map((tool) => ({ id: tool.name, name: tool.name, description: tool.description ?? "", enabled: true, tokens: toolTokens(tool), group: "Tools" }));
-  } finally {
-    await server.close().catch(() => undefined);
-  }
+  return ownedAttempt(async (signal) => {
+    let server: ConnectedMcpServer;
+    try {
+      const config = await unlessAborted(clientConfig(draft, null), signal);
+      signal.throwIfAborted();
+      server = await connectOwned(config, signal);
+    } catch (error) {
+      throw new Error(friendlyConnectorError(error, draft));
+    }
+    try {
+      signal.throwIfAborted();
+      return server.tools.map((tool) => ({ id: tool.name, name: tool.name, description: tool.description ?? "", enabled: true, tokens: toolTokens(tool), group: "Tools" }));
+    } finally {
+      await closeTransport(server);
+    }
+  }).result;
 }
 
 type PastedServer = { command?: unknown; args?: unknown; env?: unknown; url?: unknown; serverUrl?: unknown; headers?: unknown; type?: unknown; transport?: unknown };

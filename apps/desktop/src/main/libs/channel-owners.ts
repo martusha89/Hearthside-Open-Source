@@ -50,6 +50,18 @@ export function decideBot(record: ChannelBotRecord | null, current: string, enab
  * left there by approving from the wrong page. Only a person may turn it into
  * an owner.
  */
+let companionLister: (() => Promise<AgentSummary[]>) | null = null;
+
+/**
+ * The companions on this connection, or null when they cannot be listed. Null
+ * is never "there are none": a caller deciding whether a bot's companion still
+ * exists must refuse on null rather than treat everyone as gone.
+ */
+export async function knownCompanions(): Promise<Set<string> | null> {
+  if (!companionLister) return null;
+  try { return new Set((await companionLister()).map((agent) => agent.id)); } catch { return null; }
+}
+
 export function boundAgentId(account: Wire): string {
   const config = account.config as Wire | undefined;
   const nested = (config?.binding ?? account.binding) as Wire | undefined;
@@ -59,8 +71,10 @@ export function boundAgentId(account: Wire): string {
 
 /** Who owns a bot, and whether that is recorded or still only the runtime's binding. */
 export type BotOwner = {
+  /** A local settings record exists; absence says nothing about ownership elsewhere. */
+  recorded: boolean;
   accountId: string;
-  /** The recorded owner; null when this bot has not been claimed yet. */
+  /** The local recorded owner; null alone does not prove global absence of an owner. */
   agentId: string | null;
   connection: string | null;
   /** The bot belongs to the connection Hearthside is on, so it may run here. */
@@ -78,16 +92,62 @@ export type BotOwner = {
   transfer: NonNullable<ChannelBotRecord["transfer"]> | null;
 };
 
-export function botOwner(accountId: string): BotOwner {
-  const record = channelBot(accountId);
+export function botOwner(accountId: string, channelId?: string): BotOwner {
+  const stored = channelBot(accountId);
+  // A record written before records named their channel (every bot set up
+  // before 0.1.43) is still that account's record: nothing about the bot
+  // changed when the field was added, and nothing but a new bot or a claim
+  // ever wrote it, so refusing those records refused every existing bot for
+  // good. Only a record that names a DIFFERENT channel is somebody else's.
+  // Callers that need more than the record (hosting a chat's turns) also ask
+  // the channel service about this exact channel and account, which is what
+  // tells two protocols sharing an account id apart.
+  const record = channelId === undefined || !stored || stored.channelId === undefined || stored.channelId === channelId ? stored : null;
   return {
     accountId,
+    recorded: record !== null,
     agentId: record?.agentId ?? null,
     connection: record?.connection ?? null,
     here: record !== null && record.connection === connectionKey(),
     hearthsideOwned: record?.owner === "hearthside",
     transfer: record?.transfer ?? null,
   };
+}
+
+/**
+ * Whether Hearthside holds any bot record naming this companion, on any
+ * connection. A companion with none has no bot of Hearthside's that could be
+ * answering one of its chats, so a channel service that can't be asked is not
+ * a reason to hold that companion's ordinary messages.
+ */
+export function hasBotOnRecord(agentId: string): boolean {
+  if (!agentId) return false;
+  return Object.values(channelBots()).some((record) => record.agentId === agentId
+    || record.transfer?.toAgentId === agentId || record.transfer?.fromAgentId === agentId);
+}
+
+/**
+ * Give a record from before records named their channel the channel the
+ * runtime lists its bot on. Only when the account id is on that channel and no
+ * other: an id the runtime has on two protocols (its migrated legacy account
+ * can be) stays unnamed rather than being pinned to whichever was seen first.
+ * `sole` is the caller's own proof when it already holds every channel's list.
+ */
+export async function backfillBotChannel(accountId: string, channelId: string, sole?: boolean): Promise<void> {
+  const record = channelBot(accountId);
+  if (!record || record.channelId !== undefined) return;
+  if (sole === false) return;
+  if (sole === undefined) {
+    for (const other of SHOWN) {
+      const reply = await request<{ accounts?: Wire[] }>("channel_accounts_list", { channel_id: other });
+      const listed = (reply.accounts ?? []).some((account) => str(account.account_id) === accountId);
+      if (listed !== (other === channelId)) return;
+    }
+    if (!SHOWN.includes(channelId)) return;
+  }
+  const current = channelBot(accountId);
+  if (!current || current.channelId !== undefined) return;
+  setChannelBot(accountId, { ...current, channelId });
 }
 
 /** Bots this companion owns on the current connection, ready to be acted on. */
@@ -191,6 +251,7 @@ type HoldReason = "transfer" | "mismatch" | "owner-missing" | "none";
  * any other decision, so such a bot is never left running.
  */
 export async function reconcileBotOwners(listAgents: () => Promise<AgentSummary[]>): Promise<void> {
+  companionLister = listAgents;
   const current = connectionKey();
   // This pass decides afresh what starts, so anything still waiting to be
   // tried again from an earlier one is dropped rather than run alongside it.
@@ -211,9 +272,21 @@ export async function reconcileBotOwners(listAgents: () => Promise<AgentSummary[
     }
     return agents;
   };
+  // Every channel's list first, so a legacy record can be given its channel
+  // only when its account id is on exactly one of them (see backfillBotChannel).
+  // A list that didn't come back proves nothing about where an id is.
+  let everyListRead = true;
+  const discovered: Array<{ channelId: string; accounts: Wire[] }> = [];
   for (const channelId of SHOWN) {
-    const reply = await request<{ accounts?: Wire[] }>("channel_accounts_list", { channel_id: channelId }).catch(() => ({ accounts: [] as Wire[] }));
-    for (const account of reply.accounts ?? []) {
+    const reply = await request<{ accounts?: Wire[] }>("channel_accounts_list", { channel_id: channelId }).catch(() => {
+      everyListRead = false;
+      return { accounts: [] as Wire[] };
+    });
+    discovered.push({ channelId, accounts: reply.accounts ?? [] });
+  }
+  const listedOn = (accountId: string) => discovered.filter((list) => list.accounts.some((account) => str(account.account_id) === accountId)).length;
+  for (const { channelId, accounts } of discovered) {
+    for (const account of accounts) {
       const accountId = str(account.account_id);
       if (!accountId) continue;
       // One bot at a time, in the queue every other change to it uses: start-up
@@ -227,10 +300,58 @@ export async function reconcileBotOwners(listAgents: () => Promise<AgentSummary[
         const fresh = await request<{ accounts?: Wire[] }>("channel_accounts_list", { channel_id: channelId });
         const matches = fresh.accounts?.filter((item) => str(item.account_id) === accountId);
         if (connectionKey() !== current || matches?.length !== 1) return;
-        await reconcileOneBot(channelId, matches[0]!, accountId, current, knownAgents);
+        await reconcileOneBot(channelId, matches[0]!, accountId, current, knownAgents, everyListRead && listedOn(accountId) === 1);
       });
     }
   }
+}
+
+/**
+ * Letta's connector is the record of whose a bot is (decided 3 Dec).
+ *
+ * Hearthside kept its own note of each bot's companion and treated the
+ * connector's as a suggestion. A bot the connector had answering for a
+ * companion, but that Hearthside had no note for, was switched off at start-up
+ * and listed as "not assigned" until someone claimed it; a note that disagreed
+ * with the connector held the bot. Either way a bot that worked stopped working
+ * because Hearthside opened.
+ *
+ * Now the note follows the connector: when the connector has the bot answering
+ * for a companion that exists on this connection, that companion is the owner
+ * here. A bot that was on stays on.
+ *
+ * Only when the connector is unambiguous. On Telegram a missing account binding
+ * is reported from the bot's first chat, so every chat on the bot must go to
+ * that same companion; mixed or unreadable chats leave everything to the older
+ * rules below, which hold the bot. Nor is anything followed for a bot placed on
+ * another connection, part way through a move, or bound to a companion that is
+ * not on this connection (a Cloud companion's bot while on This computer).
+ */
+async function followConnector(
+  channelId: string,
+  accountId: string,
+  stored: ChannelBotRecord | null,
+  bound: string,
+  current: string,
+  on: boolean,
+  knownAgents: () => Promise<Set<string> | null>,
+): Promise<ChannelBotRecord | null> {
+  if (!bound || stored?.agentId === bound || stored?.transfer) return stored;
+  if (stored && stored.connection !== null && stored.connection !== current) return stored;
+  if (stored && stored.channelId !== undefined && stored.channelId !== channelId) return stored;
+  const known = await knownAgents();
+  if (!known?.has(bound)) return stored;
+  try {
+    const reply = await request<{ routes?: Wire[] }>("channel_routes_list", { channel_id: channelId, account_id: accountId });
+    if (!Array.isArray(reply.routes)) return stored;
+    if (reply.routes.some((route) => str(route?.account_id) === accountId && str(route?.agent_id) !== bound)) return stored;
+  } catch {
+    return stored;
+  }
+  console.log(`[channels] ${channelId} bot ${accountId} answers for a companion on this connection in Letta; ${stored?.agentId ? "its note here now says so too" : "noted as that companion's bot"}`);
+  // A bot nobody had noted was working if it was on: keep it wanted. One whose
+  // note is being corrected keeps what the person last asked of it.
+  return { owner: "hearthside", ...stored, connection: current, agentId: bound, wanted: stored?.agentId ? stored.wanted || on : on };
 }
 
 /** One bot's share of the work above, inside that bot's own queue. */
@@ -240,12 +361,13 @@ async function reconcileOneBot(
   accountId: string,
   current: string,
   knownAgents: () => Promise<Set<string> | null>,
+  soleChannel = false,
 ): Promise<void> {
   const stored = channelBot(accountId);
   const enabled = account.enabled === true;
   const running = account.running === true;
-  const { decision, record: next } = decideBot(stored, current, enabled, running);
   const bound = boundAgentId(account);
+  const { decision, record: next } = decideBot(await followConnector(channelId, accountId, stored, bound, current, enabled || running, knownAgents), current, enabled, running);
   // Only a POSITIVE disagreement counts. A bot the runtime reports with no
   // binding at all routes nowhere, which is no risk to another companion,
   // and treating "not reported" as a disagreement would hold every bot.
@@ -258,7 +380,9 @@ async function reconcileOneBot(
   // states must not be left running while Hearthside works out what it is.
   const effective: BotDecision = reason === "none" ? decision : enabled || running ? "park" : "leave";
   if (connectionKey() !== current) return;
-  if (!stored || next.connection !== stored.connection || next.wanted !== stored.wanted || next.agentId !== stored.agentId) setChannelBot(accountId, next);
+  // A record from before records named their channel learns it here.
+  if (stored && stored.channelId === undefined && soleChannel) next.channelId = channelId;
+  if (!stored || next.connection !== stored.connection || next.wanted !== stored.wanted || next.agentId !== stored.agentId || next.channelId !== stored.channelId) setChannelBot(accountId, next);
   const name = str(account.display_name) || accountId;
   try {
     if (effective === "park") {
